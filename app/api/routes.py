@@ -79,6 +79,16 @@ def _is_local_lab_request(request: Request) -> bool:
     return True
 
 
+def _has_active_interpretation_job(db: Session, request_id: int) -> bool:
+    return db.scalar(
+        select(Job.id).where(
+            Job.type == "interpret",
+            Job.status.in_(["queued", "running"]),
+            Job.payload["request_id"].as_integer() == request_id,
+        )
+    ) is not None
+
+
 def lab_user(
     request: Request,
     x_telegram_init_data: str | None = Header(default=None),
@@ -131,6 +141,7 @@ def _interpretation_job_payload(
 
     runtime_settings = {
         "ollama_chat_model": configured.get("ollama_chat_model", settings.ollama_chat_model),
+        "ollama_audit_model": configured.get("ollama_audit_model", settings.ollama_audit_model),
         "temperature": configured.get("temperature", settings.structured_reading_temperature),
         "max_interpretation_tokens": configured.get(
             "max_interpretation_tokens", settings.max_interpretation_tokens
@@ -308,14 +319,6 @@ async def create_request(
 ):
     settings = get_settings()
     tg = user["user"]
-    valid_invite = bool(settings.invite_code and user.get("start_param") == settings.invite_code)
-    if (
-        settings.invite_only
-        and tg["id"] not in settings.whitelist
-        and tg["id"] not in settings.admins
-        and not valid_invite
-    ):
-        raise HTTPException(403, "Доступ по приглашению")
     deck_id = "jane_austen"
     if not body.question.strip() and not body.spread_id:
         raise HTTPException(422, "Укажите вопрос или готовый расклад")
@@ -341,6 +344,8 @@ async def create_request(
         )
         db.add(existing)
         db.flush()
+    if existing.is_blocked:
+        raise HTTPException(403, "Доступ к сервису ограничен администратором")
     count = (
         db.scalar(
             select(func.count(TarotRequest.id)).where(
@@ -509,6 +514,9 @@ def admin_requests(user: dict = Depends(current_user), db: Session = Depends(get
                 "status": request.status,
                 "question": request.question,
                 "client_name": owner.first_name if owner else "",
+                "client_username": owner.username if owner else None,
+                "client_telegram_id": owner.telegram_id if owner else None,
+                "client_blocked": owner.is_blocked if owner else False,
                 "spread": request.spread_json,
                 "failure_reason": request.failure_reason,
                 "sensitive_flag": request.sensitive_flag,
@@ -516,6 +524,40 @@ def admin_requests(user: dict = Depends(current_user), db: Session = Depends(get
             }
         )
     return result
+
+
+@router.post("/admin/users/{telegram_id}/block")
+def block_client(
+    telegram_id: int,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    if telegram_id in get_settings().admins:
+        raise HTTPException(409, "Нельзя заблокировать администратора")
+    owner = db.scalar(select(User).where(User.telegram_id == telegram_id))
+    if not owner:
+        raise HTTPException(404, "Клиент не найден")
+    owner.is_blocked = True
+    audit(db, "client_blocked", None, user["user"]["id"])
+    db.commit()
+    return {"telegram_id": telegram_id, "is_blocked": True}
+
+
+@router.post("/admin/users/{telegram_id}/unblock")
+def unblock_client(
+    telegram_id: int,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    owner = db.scalar(select(User).where(User.telegram_id == telegram_id))
+    if not owner:
+        raise HTTPException(404, "Клиент не найден")
+    owner.is_blocked = False
+    audit(db, "client_unblocked", None, user["user"]["id"])
+    db.commit()
+    return {"telegram_id": telegram_id, "is_blocked": False}
 
 
 @router.put("/admin/requests/{request_id}/spread")
@@ -648,12 +690,25 @@ def start_interpretation(
         raise HTTPException(409, "Сначала утвердите схему расклада")
     if request.sensitive_flag and not request.sensitive_reviewed:
         raise HTTPException(409, "Сначала лично прочитайте вопрос и отметьте ручную проверку")
-    request.status = transition(request.status, RequestStatus.INTERPRETING).value
     draws = db.scalars(
         select(Draw).where(Draw.request_id == request_id).order_by(Draw.position_n)
     ).all()
     if not draws:
         raise HTTPException(422, "Сначала внесите карты")
+    if request.status == RequestStatus.INTERPRETING.value and _has_active_interpretation_job(
+        db, request_id
+    ):
+        return {"id": request_id, "status": request.status, "already_queued": True}
+    expected_positions = len(request.spread_json.get("positions", [])) + int(
+        bool(request.spread_json.get("clarifier"))
+    )
+    if len(draws) != expected_positions or [item.position_n for item in draws] != list(
+        range(1, expected_positions + 1)
+    ):
+        raise HTTPException(422, "Сначала сохраните по одной карте для каждой позиции")
+    if request.status == RequestStatus.SPREAD_READY.value:
+        request.status = transition(request.status, RequestStatus.CARDS_PENDING).value
+    request.status = transition(request.status, RequestStatus.INTERPRETING).value
     enqueue(
         db,
         "interpret",
@@ -679,6 +734,10 @@ def regenerate_interpretation(
         raise HTTPException(409, "Сначала утвердите схему расклада")
     if request.sensitive_flag and not request.sensitive_reviewed:
         raise HTTPException(409, "Сначала лично прочитайте вопрос и отметьте ручную проверку")
+    if request.status == RequestStatus.INTERPRETING.value and _has_active_interpretation_job(
+        db, request_id
+    ):
+        return {"id": request_id, "status": request.status, "already_queued": True}
     draws = db.scalars(
         select(Draw).where(Draw.request_id == request_id).order_by(Draw.position_n)
     ).all()
@@ -756,11 +815,45 @@ def update_draft(
     item.text = body.text
     if body.text != previous_text:
         item.telegram_html = None
-    from app.services.reading_facts_reference import validate_manual_text
+    from app.services.reading_facts_reference import (
+        supported_names_for_cards,
+        validate_manual_text,
+    )
+
+    request = db.get(TarotRequest, request_id)
+    drawn_card_ids = db.scalars(
+        select(Draw.card_id).where(Draw.request_id == request_id)
+    ).all()
+    allowed_names = supported_names_for_cards(drawn_card_ids, request.deck) if request else set()
 
     item.flag_details = validate_manual_text(
-        body.text, max_chars, item.flag_details or [], previous_text=previous_text
+        body.text,
+        max_chars,
+        item.flag_details or [],
+        previous_text=previous_text,
+        allowed_names=allowed_names,
     )
+    if body.text == previous_text and item.structured and item.facts:
+        from app.services.reading_validation import validate_position_alignment
+
+        current_alignment = validate_position_alignment(
+            item.structured.get("positions", []), item.facts
+        )
+        item.flag_details = [
+            flag
+            for flag in item.flag_details
+            if flag.get("code") != "position_alignment"
+        ]
+        item.flag_details.extend(
+            {
+                "severity": "review",
+                "code": "position_alignment",
+                "where": "positions",
+                "detail": detail,
+                "message": detail,
+            }
+            for detail in current_alignment
+        )
     item.flags = [flag["message"] for flag in item.flag_details]
     audit(db, "draft_updated", request_id, user["user"]["id"])
     db.commit()
@@ -915,6 +1008,7 @@ def run_reading_lab(
     runtime = stored.value if stored else {}
     runtime = {
         "ollama_chat_model": runtime.get("ollama_chat_model", get_settings().ollama_chat_model),
+        "ollama_audit_model": runtime.get("ollama_audit_model", get_settings().ollama_audit_model),
         "temperature": get_settings().structured_reading_temperature,
         "max_interpretation_tokens": runtime.get(
             "max_interpretation_tokens", get_settings().max_interpretation_tokens

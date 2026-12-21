@@ -92,13 +92,13 @@ def test_sensitive_request_requires_explicit_admin_review_before_cards(database,
         assert request.sensitive_reviewed is True
 
 
-def test_invite_only_rejects_uninvited_telegram_user(database, monkeypatch):
+def test_invite_only_is_disabled_for_public_request_intake(database, monkeypatch):
     monkeypatch.setattr(
         routes,
         "get_settings",
         lambda: SimpleNamespace(
             invite_code="private-invite",
-            invite_only=True,
+            invite_only=False,
             whitelist=set(),
             admins={42},
             daily_request_limit=5,
@@ -106,7 +106,17 @@ def test_invite_only_rejects_uninvited_telegram_user(database, monkeypatch):
         ),
     )
 
-    with database() as db, pytest.raises(HTTPException) as exc_info:
+    sent = []
+
+    async def notify_admin(*args, **kwargs):
+        sent.append(args)
+
+    async def send_client(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(routes, "notify_new_request", notify_admin)
+    monkeypatch.setattr(routes, "send_client_message", send_client)
+    with database() as db:
         asyncio.run(
             routes.create_request(
                 routes.NewRequest(question="Вопрос"),
@@ -115,7 +125,67 @@ def test_invite_only_rejects_uninvited_telegram_user(database, monkeypatch):
             )
         )
 
+        assert db.query(TarotRequest).count() == 1
+        assert sent
+
+
+def test_blocked_client_cannot_submit_new_request(database, monkeypatch):
+    monkeypatch.setattr(
+        routes,
+        "get_settings",
+        lambda: SimpleNamespace(
+            invite_code="",
+            invite_only=False,
+            whitelist=set(),
+            admins={42},
+            daily_request_limit=5,
+            default_deck="jane_austen",
+        ),
+    )
+    async def unused(*args, **kwargs):
+        raise AssertionError("blocked client must be rejected before notification")
+
+    monkeypatch.setattr(routes, "notify_new_request", unused)
+    with database() as db:
+        db.add(User(telegram_id=123456, first_name="Тест", is_blocked=True))
+        db.commit()
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(
+                routes.create_request(
+                    routes.NewRequest(question="Вопрос"),
+                    {"user": {"id": 123456, "first_name": "Тест", "username": None}},
+                    db,
+                )
+            )
     assert exc_info.value.status_code == 403
+    assert "ограничен" in exc_info.value.detail
+
+
+def test_admin_can_block_and_unblock_client(database, monkeypatch):
+    monkeypatch.setattr(routes, "require_admin", lambda _user: None)
+    monkeypatch.setattr(
+        routes,
+        "get_settings",
+        lambda: SimpleNamespace(admins={42}),
+    )
+    with database() as db:
+        owner = User(telegram_id=123456, first_name="Тест")
+        db.add(owner)
+        db.commit()
+        blocked = routes.block_client(123456, {"user": {"id": 42}}, db)
+        assert blocked["is_blocked"] is True
+        assert owner.is_blocked is True
+        unblocked = routes.unblock_client(123456, {"user": {"id": 42}}, db)
+        assert unblocked["is_blocked"] is False
+        assert owner.is_blocked is False
+
+
+def test_admin_cannot_block_another_admin(database, monkeypatch):
+    monkeypatch.setattr(routes, "require_admin", lambda _user: None)
+    monkeypatch.setattr(routes, "get_settings", lambda: SimpleNamespace(admins={42, 123456}))
+    with database() as db, pytest.raises(HTTPException) as exc_info:
+        routes.block_client(123456, {"user": {"id": 42}}, db)
+    assert exc_info.value.status_code == 409
 
 
 def test_period_spread_requires_and_persists_timeframe(database, monkeypatch):

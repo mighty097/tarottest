@@ -4,7 +4,7 @@ declare global { interface Window { Telegram?: { WebApp?: { initData: string; pl
 type Position = { n: number; title: string; meaning: string }
 type Spread = { id: string; name_ru: string; category: string; cards: number; when: string; layout: string; positions: Position[]; tips?: string[]; selectable?: boolean; clarifier?: boolean; timeframe?: string }
 type Card = { id: string; name_ru: string; name_en: string; aliases_ru: string[] }
-type RequestRow = { id: number; status: string; question: string; spread_name?: string; spread?: Spread; client_name?: string; failure_reason?: string; sensitive_flag?: boolean; sensitive_reviewed?: boolean }
+type RequestRow = { id: number; status: string; question: string; spread_name?: string; spread?: Spread; client_name?: string; client_username?: string | null; client_telegram_id?: number | null; client_blocked?: boolean; failure_reason?: string; sensitive_flag?: boolean; sensitive_reviewed?: boolean }
 type FlagDetail = { severity: 'blocker' | 'review' | 'info'; code: string; where: string; detail: string; message: string }
 type Draft = { id: number; version: number; text: string; flags: string[]; flag_details?: FlagDetail[] }
 type RuntimeSettings = { default_deck: string; auto_send: boolean; ollama_chat_model: string; temperature: number; max_interpretation_chars: number; max_interpretation_tokens: number; max_spread_positions: number; enable_reversals: boolean; signature: string }
@@ -14,6 +14,7 @@ type EditStat = { request_id: number; version: number; draft_length: number; fin
 type LabResult = { text: string; story_report: string; model: string; flags: string[]; calls: number; elapsed_ms: number; structured: { positions: { position_id: string; position_fit: 'fit' | 'tension' | 'unclear' }[] }; facts: { positions: { position_id: string; position_title: string; card_name: string }[]; counts: { major_arcana: number; reversed: number; suits: Record<string, number>; pip_numbers: Record<string, number>; strong_repeated_number_motifs: Record<string, number> } } }
 
 const configuredApi = import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '')
+const localAdminMode = ['127.0.0.1', 'localhost', '::1'].includes(window.location.hostname)
 const API = configuredApi
   ? `${configuredApi}/api`
   : window.location.hostname.endsWith('github.io')
@@ -23,7 +24,7 @@ const statusNames: Record<string, string> = { new: 'Новая', spread_pending:
 
 export default function App() {
   const tg = window.Telegram?.WebApp
-  const [tab, setTab] = useState<'new' | 'mine' | 'admin' | 'lab'>(window.location.pathname.endsWith('/admin.html') ? 'admin' : 'new')
+  const [tab, setTab] = useState<'new' | 'mine' | 'admin' | 'lab'>(window.location.pathname.endsWith('/admin.html') || localAdminMode ? 'admin' : 'new')
   const [mode, setMode] = useState<'question' | 'spread'>('question')
   const [question, setQuestion] = useState('')
   const [topic, setTopic] = useState('')
@@ -64,7 +65,7 @@ export default function App() {
   async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     let response: Response
     try {
-      response = await fetch(`${API}${path}`, { ...init, headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': initData, ...init.headers } })
+      response = await fetch(`${API}${path}`, { ...init, headers: { 'Content-Type': 'application/json', ...(initData ? { 'X-Telegram-Init-Data': initData } : {}), ...(localAdminMode ? { 'X-Local-Admin': '1' } : {}), ...init.headers } })
     } catch {
       const mobile = ['ios', 'android'].includes(tg?.platform ?? '')
       throw new Error(mobile && API.includes('127.0.0.1')
@@ -78,6 +79,14 @@ export default function App() {
   async function refreshAdmin() {
     const [rows, settings] = await Promise.all([api<RequestRow[]>('/admin/requests'), api<RuntimeSettings>('/admin/settings')])
     setAdminRows(rows); setRuntimeSettings(settings); setIsAdmin(true)
+  }
+  async function toggleClientBlock() {
+    if (!selected?.client_telegram_id) return
+    const action = selected.client_blocked ? 'unblock' : 'block'
+    await api(`/admin/users/${selected.client_telegram_id}/${action}`, { method: 'POST' })
+    await refreshAdmin()
+    setSelected(old => old ? { ...old, client_blocked: !old.client_blocked } : old)
+    setNotice(selected.client_blocked ? 'Доступ клиента восстановлен.' : 'Клиент заблокирован и больше не сможет подавать заявки.')
   }
   useEffect(() => {
     tg?.ready(); tg?.expand()
@@ -114,7 +123,7 @@ export default function App() {
         const labResult = await api<{ available: boolean }>('/lab/available').catch(() => ({ available: false }))
         if (!cancelled && labResult.available) setLabAvailable(true)
       }
-      const failed = [catalogResult, mineResult].find(result => result.status === 'rejected')
+      const failed = [catalogResult, ...(localAdminMode ? [] : [mineResult])].find(result => result.status === 'rejected')
       if (failed?.status === 'rejected') setNotice(failed.reason instanceof Error ? failed.reason.message : 'Не удалось загрузить данные')
     }
     void initialize()
@@ -211,7 +220,7 @@ export default function App() {
 
   return <main className="shell">
     <header><div className="eyebrow">TAROT OF JANE AUSTEN</div><h1>Ваш вопрос —<br/>ваш расклад</h1><p className="subtitle">Пространство для внимательного разговора с собой</p></header>
-    <nav className="tabs"><button className={tab === 'new' ? 'active' : ''} onClick={() => setTab('new')}>Новый</button><button className={tab === 'mine' ? 'active' : ''} onClick={() => { setTab('mine'); refreshMine().catch(e => setNotice(e.message)) }}>Мои расклады</button>{isAdmin && <button className={tab === 'admin' ? 'active' : ''} onClick={() => { setTab('admin'); refreshAdmin().catch(e => setNotice(e.message)) }}>Администратор</button>}{(isAdmin || labAvailable) && <button className={tab === 'lab' ? 'active' : ''} onClick={() => setTab('lab')}>Лаборатория</button>}</nav>
+    <nav className="tabs">{!localAdminMode && <><button className={tab === 'new' ? 'active' : ''} onClick={() => setTab('new')}>Новый</button><button className={tab === 'mine' ? 'active' : ''} onClick={() => { setTab('mine'); refreshMine().catch(e => setNotice(e.message)) }}>Мои расклады</button></>}{isAdmin && <button className={tab === 'admin' ? 'active' : ''} onClick={() => { setTab('admin'); refreshAdmin().catch(e => setNotice(e.message)) }}>Администратор</button>}{(isAdmin || labAvailable) && <button className={tab === 'lab' ? 'active' : ''} onClick={() => setTab('lab')}>Лаборатория</button>}</nav>
     {notice && <div className="notice" role="status">{notice}<button onClick={() => setNotice('')}>×</button></div>}
     {tab === 'new' && <section>
       <div className="segmented"><button className={mode === 'question' ? 'active' : ''} onClick={() => setMode('question')}>Свой вопрос</button><button className={mode === 'spread' ? 'active' : ''} onClick={() => setMode('spread')}>Готовый расклад</button></div>
@@ -221,7 +230,7 @@ export default function App() {
     </section>}
     {tab === 'mine' && <section><div className="section-title">История заявок</div>{requests.length === 0 ? <p className="empty">Здесь появятся ваши расклады.</p> : requests.map(row => <article className="request" key={row.id}><div><b>Расклад №{row.id}</b><span className="status">{statusNames[row.status] ?? row.status}</span></div><p>{row.question || row.spread_name || row.spread?.name_ru || 'Готовый расклад'}</p>{row.status === 'sent' && <button className="text-button" onClick={safe(async () => { const result = await api<{text:string}>(`/requests/${row.id}/interpretation`); setNotice(result.text) })}>Посмотреть трактовку</button>}</article>)}<button className="danger" onClick={safe(forget)}>Удалить мои данные</button></section>}
     {tab === 'admin' && <section className="admin-layout"><div className="section-title">Очередь заявок <span className="count">{adminRows.filter(r => ['new','spread_pending','spread_ready','cards_pending','sensitive_review'].includes(r.status)).length}</span></div><select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}><option value="all">Все статусы</option>{Object.entries(statusNames).map(([key,value]) => <option key={key} value={key}>{value}</option>)}</select><div className="admin-columns"><div className="queue">{adminRows.filter(row => statusFilter === 'all' || row.status === statusFilter).map(row => <button key={row.id} className={`queue-item ${selected?.id === row.id ? 'chosen' : ''}`} onClick={() => openAdmin(row).catch(e => setNotice(e.message))}><b>#{row.id} · {row.sensitive_flag ? 'ПРИОРИТЕТ · ' : ''}{statusNames[row.status] ?? row.status}</b><span>{row.question || row.spread_name || row.spread?.name_ru || 'Готовый расклад'}</span></button>)}</div>
-      {selected && <div className="admin-detail"><h2>Заявка №{selected.id}</h2><p>Клиент: {selected.client_name || 'Без имени'}</p><p>{selected.question}</p>{selected.spread?.timeframe && <p><b>Заданный период:</b> {selected.spread.timeframe}</p>}{selected.sensitive_flag && <div className="warning"><b>Личное рассмотрение</b><p>Автоматическая трактовка не запускается. Прочитайте вопрос лично перед дальнейшей работой.</p>{selected.sensitive_reviewed ? <p>Вопрос отмечен как прочитанный ведущим.</p> : <button className="primary small" onClick={safe(reviewSensitive)}>Я лично прочитал вопрос — разрешить дальнейшую работу</button>}</div>}{selected.failure_reason && <p className="warning">{selected.failure_reason}</p>}
+      {selected && <div className="admin-detail"><h2>Заявка №{selected.id}</h2><p>Клиент: {selected.client_name || 'Без имени'}{selected.client_username ? ` · @${selected.client_username}` : ''}</p>{selected.client_telegram_id && <><p className="footnote">Telegram ID: {selected.client_telegram_id}</p><button className={selected.client_blocked ? 'secondary' : 'danger'} onClick={safe(toggleClientBlock)}>{selected.client_blocked ? 'Разблокировать клиента' : 'Заблокировать клиента'}</button>{selected.client_blocked && <p className="warning">Клиент заблокирован. Новые заявки не принимаются.</p>}</>}<p>{selected.question}</p>{selected.spread?.timeframe && <p><b>Заданный период:</b> {selected.spread.timeframe}</p>}{selected.sensitive_flag && <div className="warning"><b>Личное рассмотрение</b><p>Автоматическая трактовка не запускается. Прочитайте вопрос лично перед дальнейшей работой.</p>{selected.sensitive_reviewed ? <p>Вопрос отмечен как прочитанный ведущим.</p> : <button className="primary small" onClick={safe(reviewSensitive)}>Я лично прочитал вопрос — разрешить дальнейшую работу</button>}</div>}{selected.failure_reason && <p className="warning">{selected.failure_reason}</p>}
         <div className="section-title">Схема расклада</div>{positions.map((position, index) => <div className="position-edit" key={position.n}><label>Позиция {position.n}</label><input value={position.title} onChange={e => setPositions(old => old.map((p,i) => i === index ? {...p,title:e.target.value} : p))}/><textarea value={position.meaning} onChange={e => setPositions(old => old.map((p,i) => i === index ? {...p,meaning:e.target.value} : p))}/><button className="text-button" onClick={() => setPositions(old => old.filter((_,i) => i !== index).map((p,i) => ({...p,n:i+1})))}>Убрать позицию</button></div>)}<label className="check"><input type="checkbox" checked={clarifierEnabled} onChange={e => setClarifierEnabled(e.target.checked)} disabled={positions.length >= 14}/> Добавить уточняющую карту «{catalog.clarifier?.title ?? 'Уточнение'}»</label><div className="inline-actions"><button onClick={() => setPositions(old => old.length < (clarifierEnabled ? 13 : 14) ? [...old,{n:old.length+1,title:'Новая позиция',meaning:'Что важно рассмотреть.'}] : old)}>+ Позиция</button><button className="primary small" onClick={safe(saveSpread)}>Утвердить схему</button></div>
         <div className="section-title">Выпавшие карты</div><label>Вставить список карт одной строкой (через запятую). «п», «(п)» или ↓ — перевёрнутая карта.</label><textarea value={pasteInput} onChange={e => setPasteInput(e.target.value)} placeholder="Тройка Подсвечников, Четвёрка Монет (п), Леди Монет ↓"/><button onClick={safe(parsePastedCards)} disabled={!pasteInput.trim()}>Разобрать строку</button>{pasteErrors.length > 0 && <div className="warning">{pasteErrors.map((error,index) => <p key={index}>{error}</p>)}</div>}{pastePreview.length > 0 && <><table className="paste-preview"><thead><tr><th>Позиция</th><th>Распознанная карта</th><th>Ориентация</th></tr></thead><tbody>{pastePreview.map(item => <tr key={item.position_n}><td>{item.position_n}. {adminPositions.find(position => position.n === item.position_n)?.title ?? ''}</td><td>{item.card_name}</td><td>{item.reversed ? 'Перевёрнутая' : 'Прямая'}</td></tr>)}</tbody></table><button className="secondary" onClick={applyPastedCards} disabled={pasteErrors.length > 0 || pastePreview.length !== adminPositions.length}>Применить распознанные карты</button></>}{adminPositions.map(position => <div className="draw-row" key={position.n}><b>{position.n}. {position.title}</b><input placeholder="Поиск по названию или псевдониму" value={search.startsWith(`${position.n}:`) ? search.slice(2) : ''} onChange={e => setSearch(`${position.n}:${e.target.value}`)}/><select value={draws[position.n]?.card_id ?? ''} onChange={e => setDraws(old => ({...old,[position.n]:{card_id:e.target.value,reversed:old[position.n]?.reversed ?? false}}))}><option value="">Выберите карту</option>{filteredCards.map(card => <option key={card.id} value={card.id}>{card.name_ru} · {card.name_en}</option>)}</select><label className="check"><input type="checkbox" checked={draws[position.n]?.reversed ?? false} onChange={e => setDraws(old => ({...old,[position.n]:{card_id:old[position.n]?.card_id ?? '',reversed:e.target.checked}}))} disabled={!runtimeSettings.enable_reversals}/> Перевёрнутая</label></div>)}<button className="primary" onClick={safe(saveDraws)} disabled={Boolean(selected.sensitive_flag && !selected.sensitive_reviewed)}>Сохранить карты</button><button className="secondary" onClick={safe(generate)} disabled={Boolean(selected.sensitive_flag && !selected.sensitive_reviewed)}>Сгенерировать трактовку</button><button className="text-button" onClick={safe(rejectRequest)}>Отклонить заявку</button>
         <label>Подсказка для повторной генерации</label><textarea value={regenerateHint} onChange={e => setRegenerateHint(e.target.value)} placeholder="Что изменить в трактовке? (необязательно)"/><div className="inline-actions"><button onClick={safe(regenerate)}>Перегенерировать</button><button onClick={safe(refreshDraft)}>Обновить черновик</button></div>

@@ -59,35 +59,64 @@ def test_start_interpretation_queues_complete_catalog_spread_context(database, m
         assert job.payload["runtime_settings"]["ollama_chat_model"] == "qwen3.5:9b"
 
 
-def test_period_spread_timeframe_is_preserved_in_interpretation_payload(database):
+def test_start_interpretation_recovers_spread_ready_request_with_saved_cards(database, monkeypatch):
+    monkeypatch.setattr(routes, "require_admin", lambda _user: None)
     cards, spreads, _ = catalog("jane_austen")
-    spread = next(item for item in spreads if item["id"] == "what_will_happen_period_6")
-    spread = {**spread, "timeframe": "с 1 по 15 января"}
-
+    spread = next(item for item in spreads if item["id"] == "career_5")
     with database() as db:
         owner = User(telegram_id=543218, first_name="Анна")
         db.add(owner)
         db.flush()
         request = TarotRequest(
             user_id=owner.id,
-            status=RequestStatus.CARDS_PENDING.value,
-            question="",
+            status=RequestStatus.SPREAD_READY.value,
             deck="jane_austen",
             spread_json=spread,
         )
         db.add(request)
         db.flush()
-        draws = [
-            Draw(request_id=request.id, position_n=index, card_id=card["id"], reversed=False)
-            for index, card in enumerate(cards[:6], start=1)
-        ]
+        for index, card in enumerate(cards[:5], start=1):
+            db.add(Draw(request_id=request.id, position_n=index, card_id=card["id"]))
+        db.flush()
 
-        payload = routes._interpretation_job_payload(request, draws, db)
+        result = routes.start_interpretation(request.id, {"user": {"id": 1}}, db)
 
-        assert payload["spread_id"] == "what_will_happen_period_6"
-        assert payload["timeframe"] == "с 1 по 15 января"
-        assert payload["spread"]["timeframe"] == "с 1 по 15 января"
-        assert len(payload["spread"]["positions"]) == 6
+        assert result["status"] == RequestStatus.INTERPRETING.value
+        assert db.query(Job).filter_by(type="interpret", status="queued").count() == 1
+
+
+def test_start_interpretation_is_idempotent_while_job_is_active(database, monkeypatch):
+    monkeypatch.setattr(routes, "require_admin", lambda _user: None)
+    cards, spreads, _ = catalog("jane_austen")
+    spread = next(item for item in spreads if item["id"] == "career_5")
+    with database() as db:
+        owner = User(telegram_id=543217, first_name="Анна")
+        db.add(owner)
+        db.flush()
+        request = TarotRequest(
+            user_id=owner.id,
+            status=RequestStatus.INTERPRETING.value,
+            deck="jane_austen",
+            spread_json=spread,
+        )
+        db.add(request)
+        db.flush()
+        for index, card in enumerate(cards[:5], start=1):
+            db.add(Draw(request_id=request.id, position_n=index, card_id=card["id"]))
+        db.add(
+            Job(
+                type="interpret",
+                payload={"request_id": request.id},
+                status="queued",
+                attempts=0,
+            )
+        )
+        db.flush()
+
+        result = routes.start_interpretation(request.id, {"user": {"id": 1}}, db)
+
+        assert result["already_queued"] is True
+        assert db.query(Job).filter_by(type="interpret", status="queued").count() == 1
 
 
 def test_worker_includes_only_opted_in_users_compact_history(database, monkeypatch):

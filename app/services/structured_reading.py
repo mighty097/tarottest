@@ -54,6 +54,18 @@ def _position_reading_focus(title: str, meaning: str) -> str:
 
     if any(
         term in normalized
+        for term in ("что порадует", "что радует", "принесёт радость", "принесет радость")
+    ):
+        additions.append(
+            "Обязательно объясни, какая конкретная сторона карты может порадовать, "
+            "принести пользу, облегчение или удовлетворение. Перевёрнутая карта не отменяет "
+            "позитивную роль позиции: ищи конструктивный смысл, например снижение давления "
+            "или восстановление ресурса, но не выдумывай его вопреки значению карты. "
+            "Одного перечисления усталости, страха или сомнений недостаточно."
+        )
+
+    if any(
+        term in normalized
         for term in (
             "препятств",
             "что мешает",
@@ -543,8 +555,12 @@ def render_reading(
     )
     if facts.get("background"):
         plain.extend(["", "Фон расклада", *facts["background"]])
-    plain.extend(["", "Расклад — повод для размышления, а не прогноз."])
-    if signature:
+    disclaimer = "Расклад — повод для размышления, а не прогноз."
+    plain.extend(["", disclaimer])
+    def normalize_tail(value: str) -> str:
+        return value.strip().rstrip(".!?… ").casefold()
+
+    if signature and normalize_tail(signature) != normalize_tail(disclaimer):
         plain.append(signature)
     html_chunks = v2_reference.render_reading(
         render_facts,
@@ -812,6 +828,144 @@ def interpret_structured_reading(payload: dict) -> dict:
             return budgets["synthesis_schema"]
         return budgets["advice_schema"]
 
+    # Production request builders pass the configured critic explicitly. Keeping
+    # direct/unit callers opt-in avoids silently adding model calls to offline tools.
+    audit_model = str(runtime.get("ollama_audit_model", "")).strip()
+    audit_metrics: list[dict] = []
+    audit_attempts = 0
+    audit_failures: list[str] = []
+
+    def independent_audit(value: StructuredReading) -> dict[str, list[str]]:
+        """Use a separate model as a semantic critic; deterministic rules remain authoritative."""
+        nonlocal audit_attempts
+        writer_model = str(
+            runtime.get("ollama_chat_model", get_settings().ollama_chat_model)
+        ).strip()
+        if not audit_model:
+            return {}
+        if audit_model == writer_model:
+            audit_failures.append(
+                "Независимый смысловой аудит пропущен: модель проверяющего не задана "
+                "или совпадает с моделью автора."
+            )
+            return {}
+        field_keys = [f"position_{item.position_id}" for item in value.positions]
+        field_keys.extend(["synthesis", "advice"])
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["issues"],
+            "properties": {
+                "issues": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["field", "kind", "excerpt", "reason"],
+                        "properties": {
+                            "field": {"type": "string", "enum": field_keys},
+                            "kind": {
+                                "type": "string",
+                                "enum": [
+                                    "position_mismatch",
+                                    "wrong_card_meaning",
+                                    "orientation_conflict",
+                                    "unsupported_claim",
+                                    "causal_overreach",
+                                    "other",
+                                ],
+                            },
+                            "excerpt": {"type": "string", "maxLength": 220},
+                            "reason": {"type": "string", "maxLength": 360},
+                        },
+                    },
+                }
+            },
+        }
+        audit_input = {
+            "question": question,
+            "spread": facts["spread_title"],
+            "verified_positions": [
+                {
+                    "field": f"position_{item.position_id}",
+                    "position": facts_by_id[item.position_id]["position_title"],
+                    "position_focus": facts_by_id[item.position_id]["position_focus"],
+                    "card": facts_by_id[item.position_id]["card_name"],
+                    "orientation": facts_by_id[item.position_id]["orientation"],
+                    "meaning": facts_by_id[item.position_id]["meaning"],
+                    "interpretation": item.interpretation,
+                }
+                for item in value.positions
+            ],
+            "synthesis": value.synthesis,
+            "advice": value.advice,
+            "instructions": (
+                "Проведи независимую смысловую проверку. Для КАЖДОЙ позиции проверь, "
+                "отвечает ли текст именно её вопросу, соответствует ли точному значению "
+                "карты и ориентации. Перевёрнутая карта сама по себе не означает негатив: "
+                "в позиции «Что порадует?» найди конкретную пользу/облегчение/удовлетворение, "
+                "а не просто перечисление усталости, страха или сомнений. В позиции «Что "
+                "огорчит?» не выдумывай негатив у поддерживающей карты. Не требуй буквального "
+                "повтора названия позиции; допускай нюанс и конструктивную переоценку. "
+                "Если текст говорит, что радость/польза — это возможность принять усталость, "
+                "снизить давление, отдохнуть или восстановить силы, считай это валидной "
+                "положительной стороной, а не утверждением, будто сама усталость приятна. "
+                "Не отвергай такую трактовку только из-за упоминания негативного состояния. "
+                "Проверяй фактические утверждения, масти/ранги/числа и причинные выводы. "
+                "Не отмечай стиль, длину или отсутствие оптимизма как ошибку. Возвращай "
+                "только конкретные исправимые ошибки с короткой цитатой; если сомневаешься, "
+                "не добавляй замечание. Ничего не переписывай."
+            ),
+        }
+        audit_runtime = {
+            **runtime,
+            "ollama_chat_model": audit_model,
+            "temperature": 0.0,
+            "max_interpretation_tokens": min(
+                int(runtime.get("max_interpretation_tokens", 1200)), 1200
+            ),
+        }
+        auditor = OllamaClient(audit_runtime)
+        try:
+            audit_attempts += 1
+            raw_audit = auditor.chat(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Ты независимый строгий редактор таро-трактовок. "
+                            "Сверяй смысл с переданными позициями и проверенными значениями. "
+                            "Не подменяй символическую интерпретацию буквальным фактом. "
+                            "Верни JSON строго по схеме."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": json.dumps(audit_input, ensure_ascii=False),
+                    },
+                ],
+                schema=schema,
+            )
+            parsed = json.loads(raw_audit)
+            if not isinstance(parsed.get("issues"), list):
+                raise ValueError("Аудитор вернул некорректный список замечаний")
+            grouped: dict[str, list[str]] = {}
+            for issue in parsed["issues"]:
+                field = issue.get("field")
+                if field not in field_keys:
+                    continue
+                message = (
+                    f"Независимый аудит [{issue.get('kind', 'other')}]: "
+                    f"{issue.get('excerpt', '')} — {issue.get('reason', 'проверь смысл')}"
+                )
+                grouped.setdefault(field, []).append(message)
+            audit_metrics.extend(auditor.call_metrics)
+            return grouped
+        except Exception as exc:
+            audit_metrics.extend(auditor.call_metrics)
+            audit_failures.append(f"Независимый смысловой аудит не выполнен: {str(exc)[:180]}")
+            return {}
+
     position_id_by_key = {
         f"pos_{item['position_n']}": item["position_id"] for item in facts["positions"]
     }
@@ -849,18 +1003,18 @@ def interpret_structured_reading(payload: dict) -> dict:
             f"{issue['severity']} / {issue['code']}: {issue['detail']}"
         )
     for key, value in initial_fields.items():
-        issues = field_issues(value)
-        issues.extend(validate_reading_claims(value, selected_cards))
-        issues.extend(validate_distribution_claims(value, selected_cards))
+        field_messages = field_issues(value)
+        field_messages.extend(validate_reading_claims(value, selected_cards))
+        field_messages.extend(validate_distribution_claims(value, selected_cards))
         if key == "synthesis":
-            issues.extend(validate_synthesis_claims(value))
+            field_messages.extend(validate_synthesis_claims(value))
         if len(value) >= field_schema_limit(key):
-            issues.append(
+            field_messages.append(
                 "Поле достигло технического лимита JSON Schema и могло быть обрезано. "
                 "Перепиши его короче, законченными предложениями, сохранив смысл."
             )
-        if issues:
-            targeted_issues.setdefault(key, []).extend(issues)
+        if field_messages:
+            targeted_issues.setdefault(key, []).extend(field_messages)
             targeted_issues[key] = list(dict.fromkeys(targeted_issues[key]))
     initial_position_answers = [
         item.model_dump(exclude={"position_reason", "ending_target"}, exclude_defaults=True)
@@ -878,6 +1032,9 @@ def interpret_structured_reading(payload: dict) -> dict:
         if matching:
             key = f"position_{matching['position_id']}"
             targeted_issues.setdefault(key, []).append(alignment_issue)
+    initial_audit_issues = independent_audit(reading)
+    for key, audit_messages in initial_audit_issues.items():
+        targeted_issues.setdefault(key, []).extend(audit_messages)
     for key in list(targeted_issues):
         targeted_issues[key] = list(dict.fromkeys(targeted_issues[key]))
     repair_flags: list[str] = []
@@ -946,6 +1103,10 @@ def interpret_structured_reading(payload: dict) -> dict:
         except Exception as exc:
             repair_flags.append(f"Точечное исправление не удалось: {str(exc)[:180]}")
 
+    post_repair_audit_issues: dict[str, list[str]] = {}
+    if targeted_issues and not repair_flags:
+        post_repair_audit_issues = independent_audit(reading)
+
     prose_safety_flags = sanitize_reading_prose(reading)
     final_fields = prose_fields(reading)
     flag_details: list[dict] = []
@@ -990,6 +1151,17 @@ def interpret_structured_reading(payload: dict) -> dict:
         add_flag("review", "synthesis_causality", "synthesis", synthesis_issue, synthesis_issue)
     for repair_issue in repair_flags:
         add_flag("review", "repair_issue", "root", repair_issue, repair_issue)
+    for audit_failure in audit_failures:
+        add_flag("blocker", "independent_audit_unavailable", "root", audit_failure, audit_failure)
+    for key, audit_messages in post_repair_audit_issues.items():
+        for audit_issue_text in audit_messages:
+            add_flag(
+                "blocker",
+                "independent_audit_unresolved",
+                key,
+                audit_issue_text,
+                audit_issue_text,
+            )
     for safety_issue in prose_safety_flags:
         add_flag("review", "prose_sanitized", "root", safety_issue, safety_issue)
     position_answers = [
@@ -997,7 +1169,8 @@ def interpret_structured_reading(payload: dict) -> dict:
         for item in reading.positions
     ]
     for alignment_issue in validate_position_alignment(position_answers, facts):
-        add_flag("review", "position_alignment", "positions", alignment_issue, alignment_issue)
+        severity = "blocker" if "описывает только трудность" in alignment_issue else "review"
+        add_flag(severity, "position_alignment", "positions", alignment_issue, alignment_issue)
     for story_layer_issue in validate_story_layer(story_layer, selected_cards):
         if (
             "пока нет отдельного проверенного факта" in story_layer_issue
@@ -1033,6 +1206,7 @@ def interpret_structured_reading(payload: dict) -> dict:
             seen_flags.add(signature)
             unique_flags.append(flag)
     model_metrics = client.call_metrics
+    all_model_metrics = model_metrics + audit_metrics
     return {
         "text": text,
         "telegram_html": telegram_html,
@@ -1048,14 +1222,16 @@ def interpret_structured_reading(payload: dict) -> dict:
         "facts": facts,
         "flags": list(dict.fromkeys(flag["message"] for flag in unique_flags)),
         "flag_details": unique_flags,
-        "calls": calls,
+        "calls": len(raw_model_responses) + audit_attempts,
         "elapsed_ms": round((time.perf_counter() - started) * 1000),
         "model_metrics": {
-            "calls": len(model_metrics),
-            "prompt_tokens": sum(item["prompt_eval_count"] for item in model_metrics),
-            "output_tokens": sum(item["eval_count"] for item in model_metrics),
-            "model_duration_ms": round(sum(item["total_duration_ms"] for item in model_metrics), 2),
-            "call_details": model_metrics,
+            "calls": len(model_metrics) + len(audit_metrics),
+            "prompt_tokens": sum(item["prompt_eval_count"] for item in all_model_metrics),
+            "output_tokens": sum(item["eval_count"] for item in all_model_metrics),
+            "model_duration_ms": round(
+                sum(item["total_duration_ms"] for item in all_model_metrics), 2
+            ),
+            "call_details": all_model_metrics,
         },
         "retrieval": "not_used_card_ids_are_known",
         "raw_model_responses": raw_model_responses,

@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     miniapp_url: str = "https://example.com"
     miniapp_admin_url: str = ""
     miniapp_origin: str = ""
+    local_admin_enabled: bool = False
     init_data_max_age_seconds: int = 86400
     worker_token: str = ""
     backend_url: str = "http://127.0.0.1:8000"
@@ -40,7 +41,7 @@ class Settings(BaseSettings):
     lab_local_test_mode: bool = False
     lab_run_log_path: str = "data/lab_runs.jsonl"
     daily_request_limit: int = 5
-    invite_only: bool = True
+    invite_only: bool = False
     invite_code: str = ""
     whitelist_ids: str = ""
     data_retention_days: int = 180

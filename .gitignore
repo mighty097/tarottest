@@ -8,6 +8,8 @@ __pycache__/
 .mypy_cache/
 *.py[cod]
 *.sqlite3
+*.sqlite
+*.sqlite-*
 *.db
 *.npy
 node_modules/

@@ -28,7 +28,37 @@ def test_feedback_keyboard_has_three_explicit_self_report_options():
     ]
 
 
-def test_start_keyboard_exposes_admin_app_only_to_admins():
+def test_new_request_notification_is_plain_message_not_admin_webapp(monkeypatch):
+    from types import SimpleNamespace
+
+    sent = []
+
+    class Session:
+        async def close(self):
+            return None
+
+    class FakeBot:
+        session = Session()
+
+        async def send_message(self, chat_id, text, **kwargs):
+            sent.append((chat_id, text, kwargs))
+
+    monkeypatch.setattr(
+        telegram,
+        "get_settings",
+        lambda: SimpleNamespace(bot_token="token", admins={42}),
+    )
+    monkeypatch.setattr(telegram, "make_bot", FakeBot)
+    asyncio.run(telegram.notify_new_request(123, "Клиент", "Мой вопрос", "Три карты"))
+
+    assert len(sent) == 1
+    assert sent[0][0] == 42
+    assert "Заявка №123" in sent[0][1]
+    assert "http://127.0.0.1:8000/" in sent[0][1]
+    assert sent[0][2] == {}
+
+
+def test_start_keyboard_offers_only_the_client_app_to_everyone():
     from types import SimpleNamespace
 
     settings = SimpleNamespace(
@@ -40,9 +70,9 @@ def test_start_keyboard_exposes_admin_app_only_to_admins():
     admin = start_keyboard(settings, 42)
     client = start_keyboard(settings, 99)
 
-    assert [row[0].text for row in admin.keyboard] == ["Открыть расклад", "Админ-панель"]
+    assert [row[0].text for row in admin.keyboard] == ["Открыть расклад"]
     assert [row[0].text for row in client.keyboard] == ["Открыть расклад"]
-    assert admin.keyboard[1][0].web_app.url == settings.miniapp_admin_url
+    assert admin.keyboard[0][0].web_app.url == settings.miniapp_url
 
 
 def test_empty_telegram_proxy_is_treated_as_unset(monkeypatch):

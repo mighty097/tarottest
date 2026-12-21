@@ -43,7 +43,6 @@ def test_web_app_payload_is_bound_to_telegram_sender(monkeypatch):
                     "topic": "работа",
                     "spread_id": "three_ppf",
                     "deck": "jane_austen",
-                    "timeframe": "ближайшая неделя",
                 }
             ),
             button_text="Открыть расклад",
@@ -54,7 +53,6 @@ def test_web_app_payload_is_bound_to_telegram_sender(monkeypatch):
 
     assert captured["body"].question == "На что обратить внимание?"
     assert captured["body"].spread_id == "three_ppf"
-    assert captured["body"].timeframe == "ближайшая неделя"
     assert captured["user"]["user"]["id"] == 987654
     assert captured["db"] is database
 

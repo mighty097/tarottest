@@ -43,6 +43,30 @@ def load_data(data_dir):
     }
 
 
+def supported_names_for_cards(card_ids, deck_id="jane_austen"):
+    """Names explicitly attributed to the selected cards by trusted deck data."""
+    from app.services.catalog import catalog, deck_directory
+
+    cards, _, _ = catalog(deck_id)
+    selected = [card for card in cards if card["id"] in set(card_ids)]
+    trusted_text = " ".join(
+        value
+        for card in selected
+        for value in (
+            (card.get("austen") or {}).get("scene", ""),
+            (card.get("austen") or {}).get("novel", ""),
+            card.get("art_line", ""),
+        )
+        if isinstance(value, str)
+    )
+    forbidden = load_data(deck_directory(deck_id))["forbidden"]["names"]
+    return {
+        match.group(0).casefold()
+        for pattern in forbidden
+        for match in re.finditer(pattern, trusted_text, re.IGNORECASE)
+    }
+
+
 # ----------------------------------------------------------------------------- факты
 def _count(cards, orientations=None):
     suits: dict[str, int] = {}
@@ -279,7 +303,9 @@ def validate_response(facts, resp, data, limits, *, check_number_language=True):
     return flags
 
 
-def validate_manual_text(text, max_chars, previous_flags, previous_text=""):
+def validate_manual_text(
+    text, max_chars, previous_flags, previous_text="", allowed_names=None
+):
     """Recheck editable plain text before clearing fixable draft blockers."""
     data = json.loads(
         (Path(__file__).resolve().parents[2] / "data" / "forbidden_terms.json").read_text(
@@ -297,9 +323,11 @@ def validate_manual_text(text, max_chars, previous_flags, previous_text=""):
                 "message": f"Ручная версия длиннее мягкого ориентира: {len(text)} / {max_chars}.",
             }
         )
+    allowed = {name.casefold() for name in (allowed_names or set())}
     for pattern in data["names"]:
-        match = re.search(pattern, text, re.IGNORECASE)
-        if match:
+        for match in re.finditer(pattern, text, re.IGNORECASE):
+            if match.group(0).casefold() in allowed:
+                continue
             result.append(
                 {
                     "severity": "blocker",
@@ -378,8 +406,12 @@ def render_reading(facts, resp, *, user_name=None, signature="", limit=4000):
         blocks.append("<b>Общая картина</b>\n" + "\n".join(e(x) for x in facts["background"]))
     blocks.append("<b>Вывод</b>\n" + e(resp["synthesis"].strip()))
     blocks.append("<b>Совет</b>\n" + e(resp["advice"].strip()))
-    tail = "<i>Расклад — повод для размышления, а не прогноз.</i>" + (
-        f"\n{e(signature)}" if signature else ""
+    disclaimer = "Расклад — повод для размышления, а не прогноз."
+    normalized_signature = signature.strip().rstrip(".!?… ").casefold()
+    normalized_disclaimer = disclaimer.rstrip(".!?… ").casefold()
+    same_as_disclaimer = normalized_signature == normalized_disclaimer
+    tail = f"<i>{e(disclaimer)}</i>" + (
+        f"\n{e(signature)}" if signature and not same_as_disclaimer else ""
     )
     blocks.append(tail)
     return split_message("\n\n".join(blocks), limit)

@@ -492,8 +492,12 @@ def validate_position_alignment(positions: list[dict], facts: dict) -> list[str]
         )
         help_position = (
             bool(
-                re.search(r"что помогает|помощ|ресурс|поддержк", title.casefold())
-                or re.search(r"что помогает|помощ|поддержк", focus)
+                re.search(r"что помогает|помощь|ресурс|поддержка", title.casefold())
+                or re.search(
+                    r"что помогает|источник помощи|конкретный ресурс|"
+                    r"поддержка как ресурс|какой ресурс поддерживает",
+                    focus,
+                )
             )
             and not crossing_position
         )
@@ -503,11 +507,41 @@ def validate_position_alignment(positions: list[dict], facts: dict) -> list[str]
             r"поверхност|завышенн|неудовлетвор|разочар|сомнительн|неоправдан|несоответ|"
             r"зависим|недостат|неясн|иллюз|обман|перегруз|тревог|уязвим|напряж|"
             r"разноглас|расхожд|закрытост|недовер|дистанц|тупик|нереш|неравн|противореч|"
-            r"непризнан|халат|нечест|вражд|искаж|самодовольств|жадност"
+            r"непризнан|халат|нечест|вражд|искаж|самодовольств|жадност|устал|истощ"
         )
         supportive_terms = (
             r"помога|поддерж|ресурс|опор|возможност|содейств|сильн\w* сторон|способност"
         )
+        positive_outcome_position = bool(
+            position_id == "what_pleases"
+            or re.search(
+                r"что порадует|что радует|что принес[её]т радость|благоприятн\w+ сторона",
+                title.casefold(),
+            )
+        )
+        if positive_outcome_position:
+            benefit_terms = (
+                r"облегч|удовлетвор|радост|приятн|порад|наслажден|удобств|выигрыш|"
+                r"польз\w*|ценн\w*|восстанов|отдых|свобод|ясност|тепл\w* отнош|"
+                r"поддерж|вдохнов|успех|достижен|удобн\w* момент|сниз\w+ нагруз|"
+                r"признан\w+ устал|принят\w+ себя|бережн\w+ к себе"
+            )
+            has_benefit = bool(re.search(benefit_terms, prose))
+            has_clear_negative_only = bool(re.search(negative_terms, prose)) and not has_benefit
+            if has_clear_negative_only:
+                flags.append(
+                    f"Позиция «{title}»: трактовка описывает только трудность и не раскрывает, "
+                    "что именно может порадовать или принести пользу."
+                )
+                role_issue_added = True
+            elif has_benefit:
+                role_evidence_found = True
+            elif not re.search(r"неясн|недостаточно данных|карта не да[её]т ответа", prose):
+                flags.append(
+                    f"Позиция «{title}»: не раскрыта положительная сторона значения карты; "
+                    "нужна конкретная польза, облегчение или удовлетворение."
+                )
+                role_issue_added = True
         goal_terms = (
             r"цель|направлен|ориентир|стрем|желаем|результат|намерен|приоритет|"
             r"баланс|выбор|гибк|сохранить|развивать"

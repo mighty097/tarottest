@@ -460,6 +460,79 @@ def test_position_alignment_checks_obstacle_help_and_goal_roles():
     assert any("не раскрывает цель или направление" in item for item in flags)
 
 
+def test_position_alignment_does_not_treat_what_pleases_as_a_help_resource_position():
+    positions = [
+        {
+            "n": 1,
+            "id": "position_1",
+            "title": "Что порадует?",
+            "meaning": "Благоприятная тема, поддержка или то, что может принести удовлетворение.",
+        }
+    ]
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "maj_08_strength", "reversed": True}],
+        positions=positions,
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "tension",
+        "interpretation": "Карта указывает на внутреннюю усталость и сомнения.",
+    }
+
+    flags = validate_position_alignment([answer], facts)
+
+    assert not any("не назван конкретный ресурс" in item for item in flags)
+
+
+def test_what_pleases_rejects_negative_only_reading_even_when_model_reports_fit():
+    positions = [
+        {
+            "n": 1,
+            "id": "position_1",
+            "title": "Что порадует?",
+            "meaning": "Благоприятная тема, поддержка или то, что может принести удовлетворение.",
+        }
+    ]
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "maj_08_strength", "reversed": True}],
+        positions=positions,
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "fit",
+        "interpretation": "Карта указывает на внутреннюю усталость и сомнения.",
+    }
+
+    flags = validate_position_alignment([answer], facts)
+
+    assert any("описывает только трудность" in item for item in flags)
+
+
+def test_what_pleases_accepts_constructive_benefit_from_reversed_strength():
+    positions = [
+        {
+            "n": 1,
+            "id": "position_1",
+            "title": "Что порадует?",
+            "meaning": "Благоприятная тема, поддержка или то, что может принести удовлетворение.",
+        }
+    ]
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "maj_08_strength", "reversed": True}],
+        positions=positions,
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "fit",
+        "interpretation": (
+            "Порадовать может возможность признать усталость, снизить нагрузку "
+            "и постепенно восстановить силы."
+        ),
+    }
+
+    assert validate_position_alignment([answer], facts) == []
+
+
 def test_position_alignment_does_not_confuse_foundation_with_help_but_checks_separation():
     positions = [
         {
@@ -846,6 +919,47 @@ def test_renderer_escapes_dynamic_html_and_includes_art_background_and_signature
     assert "<script>" not in html
 
 
+def test_renderer_does_not_duplicate_default_disclaimer_as_signature():
+    reading = StructuredReading.model_validate(
+        {
+            "positions": [
+                {
+                    "position_id": "position_1",
+                    "card_id": "candles_01",
+                    "orientation": "upright",
+                    "interpretation": "Короткая трактовка.",
+                    "position_fit": "fit",
+                }
+            ],
+            "synthesis": "Краткий вывод.",
+            "advice": "Практический совет.",
+            "uncertainties": [],
+        }
+    )
+    facts = {
+        "spread_title": "Проверка",
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_n": 1,
+                "position_title": "Позиция",
+                "card_name": "Туз",
+                "orientation": "upright",
+            }
+        ],
+        "background": [],
+    }
+
+    plain, chunks = render_reading(
+        reading,
+        facts,
+        signature="Расклад — повод для размышления, а не прогноз",
+    )
+
+    assert plain.count("Расклад — повод для размышления, а не прогноз") == 1
+    assert "\nРасклад — повод для размышления, а не прогноз" not in "\n".join(chunks)
+
+
 def test_structured_flags_separate_blockers_from_story_information(monkeypatch):
     draws = [
         {"position_n": index, "card_id": card_id, "reversed": False}
@@ -920,6 +1034,35 @@ def test_manual_text_validation_clears_only_corrected_blockers():
 
     assert [flag["code"] for flag in corrected] == ["story_evidence_missing"]
     assert any(flag["code"] == "unsupported_name" for flag in still_bad)
+
+
+def test_manual_text_allows_only_names_supported_by_drawn_card_attributions():
+    from app.services.reading_facts_reference import supported_names_for_cards
+
+    allowed = supported_names_for_cards(["maj_08_strength", "maj_10_wheel_of_fortune"])
+    previous = []
+
+    result = validate_manual_text(
+        "На карте: Фанни Прайс и Генри Крофорд («Мэнсфилд-парк»). "
+        "Танец («Эмма»). Дарси здесь не изображён.",
+        2500,
+        previous,
+        allowed_names=allowed,
+    )
+
+    blocked_names = [flag["detail"] for flag in result if flag["code"] == "unsupported_name"]
+    assert blocked_names == ["Дарси"]
+
+
+def test_manual_text_still_blocks_austen_names_not_supported_by_drawn_cards():
+    from app.services.reading_facts_reference import supported_names_for_cards
+
+    allowed = supported_names_for_cards(["maj_08_strength"])
+    result = validate_manual_text(
+        "Элизабет Беннет принимает решение.", 2500, [], allowed_names=allowed
+    )
+
+    assert any(flag["code"] == "unsupported_name" for flag in result)
 
 
 def test_manual_text_edit_cannot_clear_field_length_blocker_by_shortening_other_text():
@@ -1512,6 +1655,69 @@ def test_pipeline_repairs_only_the_field_with_a_false_numeric_claim(monkeypatch)
     assert len(result["raw_model_responses"]) == 2
     assert "Число 4 повторяется" not in result["text"]
     assert not any("число 4" in flag.lower() for flag in result["flags"])
+
+
+def test_pipeline_uses_independent_auditor_repairs_and_rechecks(monkeypatch):
+    draws = sample_draws()
+    initial = {
+        "positions": [
+            {
+                "position_id": position["id"],
+                "card_id": draw["card_id"],
+                "orientation": "reversed" if draw["reversed"] else "upright",
+                "interpretation": f"Позиция {position['n']}: отдельная сторона вопроса.",
+                "position_fit": "fit",
+            }
+            for position, draw in zip(WHAT_WILL_HAPPEN_POSITIONS, draws, strict=True)
+        ],
+        "synthesis": "В раскладе соседствуют несколько самостоятельных тем.",
+        "advice": "Проверьте факты перед следующим шагом.",
+    }
+    calls = []
+
+    def fake_chat(self, messages, *, schema=None):
+        calls.append(schema)
+        if "positions" in schema["properties"]:
+            return json.dumps(initial, ensure_ascii=False)
+        if "issues" in schema["properties"]:
+            if sum("issues" in item["properties"] for item in calls) == 1:
+                return json.dumps(
+                    {
+                        "issues": [
+                            {
+                                "field": "position_situation",
+                                "kind": "position_mismatch",
+                                "excerpt": "отдельная сторона вопроса",
+                                "reason": "не раскрыта роль позиции",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+            return json.dumps({"issues": []})
+        assert schema["required"] == ["position_situation"]
+        return json.dumps(
+            {"position_situation": "Карта описывает текущий фон ситуации."},
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
+    result = interpret_structured_reading(
+        {
+            "question": "Что происходит?",
+            "draws": draws,
+            "deck": "jane_austen",
+            "runtime_settings": {
+                "ollama_chat_model": "writer-model",
+                "ollama_audit_model": "critic-model",
+            },
+        }
+    )
+
+    assert len(calls) == 4
+    assert result["calls"] == 4
+    assert "Карта описывает текущий фон ситуации." in result["text"]
+    assert not any("Независимый аудит" in flag for flag in result["flags"])
 
 
 def test_pipeline_repairs_false_major_arcana_distribution_claim(monkeypatch):

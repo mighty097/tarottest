@@ -27,14 +27,6 @@ def start_keyboard(settings, user_id: int | None) -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton(text="Открыть расклад", web_app=WebAppInfo(url=settings.miniapp_url))]
     ]
-    if user_id in settings.admins and settings.miniapp_admin_url:
-        rows.append(
-            [
-                KeyboardButton(
-                    text="Админ-панель", web_app=WebAppInfo(url=settings.miniapp_admin_url)
-                )
-            ]
-        )
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
 

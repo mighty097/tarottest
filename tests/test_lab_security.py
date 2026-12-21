@@ -5,6 +5,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from app.api import routes
+from app.api.deps import current_user
 from app.api.routes import _is_local_lab_request
 
 
@@ -21,6 +22,50 @@ def _request(client_host: str, headers: dict[str, str]) -> Request:
             "scheme": "http",
         }
     )
+
+
+def test_local_admin_access_requires_enabled_flag_header_and_loopback(monkeypatch):
+    monkeypatch.setattr(
+        "app.api.deps.get_settings",
+        lambda: SimpleNamespace(local_admin_enabled=True, admins={579013086}, bot_token=""),
+    )
+    scope = _request(
+        "127.0.0.1",
+        {"host": "127.0.0.1:8000", "origin": "http://127.0.0.1:8000", "x-local-admin": "1"},
+    ).scope
+    scope["path"] = "/api/admin/requests"
+    user = current_user(Request(scope), x_telegram_init_data=None, x_local_admin="1")
+    assert user["user"]["id"] == 579013086
+
+
+def test_local_admin_access_rejects_external_origin(monkeypatch):
+    monkeypatch.setattr(
+        "app.api.deps.get_settings",
+        lambda: SimpleNamespace(local_admin_enabled=True, admins={579013086}, bot_token=""),
+    )
+    request = _request(
+        "127.0.0.1",
+        {"host": "127.0.0.1:8000", "origin": "https://evil.example", "x-local-admin": "1"},
+    )
+    request.scope["path"] = "/api/admin/requests"
+    with pytest.raises(HTTPException) as exc:
+        current_user(request, x_telegram_init_data=None, x_local_admin="1")
+    assert exc.value.status_code == 401
+
+
+def test_local_admin_header_does_not_authorize_client_endpoints(monkeypatch):
+    monkeypatch.setattr(
+        "app.api.deps.get_settings",
+        lambda: SimpleNamespace(local_admin_enabled=True, admins={579013086}, bot_token=""),
+    )
+    request = _request(
+        "127.0.0.1",
+        {"host": "127.0.0.1:8000", "origin": "http://127.0.0.1:8000", "x-local-admin": "1"},
+    )
+    request.scope["path"] = "/api/requests"
+    with pytest.raises(HTTPException) as exc:
+        current_user(request, x_telegram_init_data=None, x_local_admin="1")
+    assert exc.value.status_code == 401
 
 
 def test_direct_loopback_request_is_local():
