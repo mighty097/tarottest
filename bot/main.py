@@ -23,16 +23,25 @@ logging.basicConfig(level=logging.INFO)
 router = Router()
 
 
+def start_keyboard(settings, user_id: int | None) -> ReplyKeyboardMarkup:
+    rows = [
+        [KeyboardButton(text="Открыть расклад", web_app=WebAppInfo(url=settings.miniapp_url))]
+    ]
+    if user_id in settings.admins and settings.miniapp_admin_url:
+        rows.append(
+            [
+                KeyboardButton(
+                    text="Админ-панель", web_app=WebAppInfo(url=settings.miniapp_admin_url)
+                )
+            ]
+        )
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
+
+
 @router.message(CommandStart())
 async def start(message: Message) -> None:
     settings = get_settings()
-    keyboard = ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="Открыть расклад", web_app=WebAppInfo(url=settings.miniapp_url))]
-        ],
-        resize_keyboard=True,
-        is_persistent=True,
-    )
+    keyboard = start_keyboard(settings, message.from_user.id if message.from_user else None)
     await message.answer(
         "Добро пожаловать! Здесь можно задать свой вопрос или выбрать готовый расклад. "
         "Таролог вручную вытянет карты, подготовит трактовку и отправит её вам.\n\n"

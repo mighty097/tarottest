@@ -1,6 +1,7 @@
 import asyncio
 
 import bot.telegram as telegram
+from bot.main import start_keyboard
 from bot.telegram import feedback_keyboard, split_telegram_text
 
 
@@ -25,6 +26,23 @@ def test_feedback_keyboard_has_three_explicit_self_report_options():
         "feedback:123:partially",
         "feedback:123:not_matched",
     ]
+
+
+def test_start_keyboard_exposes_admin_app_only_to_admins():
+    from types import SimpleNamespace
+
+    settings = SimpleNamespace(
+        admins={42},
+        miniapp_url="https://example.com/client",
+        miniapp_admin_url="https://example.com/admin.html",
+    )
+
+    admin = start_keyboard(settings, 42)
+    client = start_keyboard(settings, 99)
+
+    assert [row[0].text for row in admin.keyboard] == ["Открыть расклад", "Админ-панель"]
+    assert [row[0].text for row in client.keyboard] == ["Открыть расклад"]
+    assert admin.keyboard[1][0].web_app.url == settings.miniapp_admin_url
 
 
 def test_empty_telegram_proxy_is_treated_as_unset(monkeypatch):
