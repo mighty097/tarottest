@@ -10,12 +10,18 @@ from app.services.catalog import catalog
 from app.services.lab_run_log import append_lab_run
 from app.services.ollama import OllamaClient
 from app.services.reading_facts_reference import validate_manual_text
-from app.services.reading_validation import validate_position_alignment, validate_synthesis_claims
+from app.services.reading_validation import (
+    validate_distribution_claims,
+    validate_position_alignment,
+    validate_reading_claims,
+    validate_synthesis_claims,
+)
 from app.services.structured_reading import (
     WHAT_WILL_HAPPEN_DAY_POSITIONS,
     WHAT_WILL_HAPPEN_POSITIONS,
     StructuredReading,
     _field_budgets,
+    _position_reading_focus,
     _response_schema,
     build_reading_facts,
     interpret_structured_reading,
@@ -167,6 +173,476 @@ def test_position_alignment_surfaces_positive_card_conflict_and_model_tension():
     answers[2]["position_fit"] = "tension"
     flags = validate_position_alignment(answers, facts)
     assert any("смысловое напряжение" in flag for flag in flags)
+
+
+def test_structured_fact_background_does_not_apply_upright_rank_phrase_to_mixed_orientations():
+    draws = [
+        {"position_n": 1, "card_id": "candles_03", "reversed": False},
+        {"position_n": 2, "card_id": "quills_03", "reversed": True},
+        {"position_n": 3, "card_id": "coins_03", "reversed": True},
+        {"position_n": 4, "card_id": "teacups_04", "reversed": False},
+        {"position_n": 5, "card_id": "coins_08", "reversed": False},
+    ]
+    facts = build_reading_facts(draws)
+
+    assert not any(motif["type"] == "rank" for motif in facts["motifs"])
+
+
+def test_structured_fact_background_does_not_use_dominant_upright_phrase_for_mixed_rank():
+    draws = [
+        {"position_n": 1, "card_id": "candles_03", "reversed": False},
+        {"position_n": 2, "card_id": "quills_03", "reversed": False},
+        {"position_n": 3, "card_id": "coins_03", "reversed": False},
+        {"position_n": 4, "card_id": "teacups_03", "reversed": True},
+        {"position_n": 5, "card_id": "coins_08", "reversed": False},
+    ]
+    facts = build_reading_facts(draws)
+    assert not any(motif["type"] == "rank" for motif in facts["motifs"])
+
+
+def test_structured_fact_background_labels_reversed_rank_motif_without_upright_meaning():
+    draws = [
+        {"position_n": 1, "card_id": "candles_03", "reversed": True},
+        {"position_n": 2, "card_id": "quills_03", "reversed": True},
+        {"position_n": 3, "card_id": "coins_03", "reversed": True},
+        {"position_n": 4, "card_id": "teacups_04", "reversed": False},
+        {"position_n": 5, "card_id": "coins_08", "reversed": False},
+    ]
+    facts = build_reading_facts(draws)
+    motif = next(item for item in facts["motifs"] if item["type"] == "rank")
+
+    assert motif["orientation"] == "reversed"
+    assert motif["count"] == 3
+    assert "перевёрнутом положении" in motif["line"]
+    assert "рост и расширение" not in motif["line"]
+
+
+def test_structured_claim_validation_checks_numeric_major_and_court_counts():
+    cards, _, _ = catalog()
+    by_id = {card["id"]: card for card in cards}
+    selected = [
+        by_id["maj_00_fool"],
+        by_id["maj_01_magician"],
+        by_id["candles_03"],
+        by_id["coins_lord"],
+        by_id["teacups_lady"],
+    ]
+
+    assert validate_reading_claims("Число 3 повторяется и задаёт мотив.", selected)
+    distribution = validate_distribution_claims(
+        "В раскладе три Старших аркана и три придворные карты.", selected
+    )
+    assert any("заявлено 3 старших арканов" in item for item in distribution)
+    assert any("заявлено 3 придворных карт" in item for item in distribution)
+    assert any(
+        "масти coins" in item
+        for item in validate_distribution_claims("Две карты масти Монет.", selected)
+    )
+    assert any(
+        "преобладании масти coins" in item
+        for item in validate_distribution_claims("Преобладает масть Монет.", selected)
+    )
+
+
+def test_suit_validator_accepts_actual_count_and_rejects_false_suit_prevalence():
+    cards, _, _ = catalog()
+    by_id = {card["id"]: card for card in cards}
+    selected = [
+        by_id["coins_02"],
+        by_id["coins_03"],
+        by_id["coins_04"],
+        by_id["candles_05"],
+        by_id["teacups_06"],
+    ]
+
+    assert validate_distribution_claims("Три карты масти Монет.", selected) == []
+    assert validate_distribution_claims("Преобладает масть Чаш.", selected)
+
+
+@pytest.mark.parametrize(
+    ("card_ids", "suit_label"),
+    [
+        (["candles_02", "candles_03", "candles_04"], "Подсвечников"),
+        (["teacups_02", "teacups_03", "teacups_04"], "Чаш"),
+        (["quills_02", "quills_03", "quills_04"], "Перьев"),
+        (["coins_02", "coins_03", "coins_04"], "Монет"),
+    ],
+)
+def test_suit_validator_resolves_each_supported_russian_suit_alias(card_ids, suit_label):
+    cards, _, _ = catalog()
+    by_id = {card["id"]: card for card in cards}
+    selected = [by_id[card_id] for card_id in card_ids]
+
+    assert validate_distribution_claims(f"Три карты масти {suit_label}.", selected) == []
+
+
+@pytest.mark.parametrize(
+    ("count_word", "count"),
+    [("одиннадцать", 11), ("двенадцать", 12), ("тринадцать", 13), ("четырнадцать", 14)],
+)
+def test_distribution_validator_parses_russian_counts_from_eleven_through_fourteen(
+    count_word, count
+):
+    majors = [
+        {"arcana": "major", "number": None, "rank": None} for _ in range(count - 1)
+    ]
+    courts = [
+        {"arcana": "minor", "number": None, "rank": "lord", "suit": "coins"}
+        for _ in range(count - 1)
+    ]
+    coins = [
+        {"arcana": "minor", "number": 2, "rank": None, "suit": "coins"}
+        for _ in range(count)
+    ]
+
+    assert validate_distribution_claims(
+        f"В раскладе {count_word} Старших арканов.", majors
+    )
+    assert validate_distribution_claims(
+        f"В раскладе {count_word} придворных карт.", courts
+    )
+    assert validate_distribution_claims(f"В раскладе {count_word} карт масти Монет.", coins) == []
+
+
+def test_yes_no_position_requires_explicit_polarity_and_respects_neutral_card_signal():
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "maj_02_high_priestess", "reversed": False}],
+        positions=[
+            {
+                "n": 1,
+                "id": "position_1",
+                "title": "Итоговый перевес: да или нет?",
+                "meaning": "Тон ответа определяется картой.",
+            }
+        ],
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "fit",
+        "interpretation": "Карта говорит о необходимости наблюдать и собирать сведения.",
+    }
+
+    flags = validate_position_alignment([answer], facts)
+    assert any("не дан ответ «да/нет»" in item for item in flags)
+    answer["interpretation"] = "Ответ зависит от недостающих сведений; пока он неопределён."
+    assert not any("категорично" in item for item in validate_position_alignment([answer], facts))
+
+
+def test_yes_no_position_flags_polarity_that_conflicts_with_card_signal():
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "maj_00_fool", "reversed": False}],
+        positions=[
+            {
+                "n": 1,
+                "id": "position_1",
+                "title": "Итоговый перевес: да или нет?",
+                "meaning": "Тон ответа определяется картой.",
+            }
+        ],
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "fit",
+        "interpretation": "Скорее нет: карта указывает на осторожность.",
+    }
+
+    flags = validate_position_alignment([answer], facts)
+
+    assert any("противоречит сигналу yes_no" in item for item in flags)
+
+
+def test_reversed_yes_no_card_does_not_inherit_upright_polarity_as_a_fact():
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "maj_00_fool", "reversed": True}],
+        positions=[
+            {
+                "n": 1,
+                "id": "position_1",
+                "title": "Итоговый перевес: да или нет?",
+                "meaning": "Тон ответа определяется картой.",
+            }
+        ],
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "fit",
+        "interpretation": "Скорее нет: перевёрнутое значение требует осторожности.",
+    }
+
+    flags = validate_position_alignment([answer], facts)
+
+    assert not any("противоречит сигналу yes_no" in item for item in flags)
+    assert not any("категорично" in item for item in flags)
+
+
+@pytest.mark.parametrize(
+    "interpretation, expected_flag",
+    [
+        (
+            "Перевёрнутая карта советует не спешить с подписанием договора.",
+            "не дан ответ «да/нет»",
+        ),
+        ("Да. Скорее всего, договор потребует дополнительных усилий.", "ответ категоричен"),
+        ("Зависит от условий договора; сначала проверьте обязательства сторон.", None),
+        ("Пока неясно, насколько условия окажутся выполнимыми.", None),
+    ],
+)
+def test_yes_no_requires_an_explicit_decision_not_only_advice(interpretation, expected_flag):
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "coins_07", "reversed": True}],
+        positions=[
+            {
+                "n": 1,
+                "id": "position_1",
+                "title": "Ответ",
+                "meaning": "Тон ответа определяется картой: нейтральная = зависит от условий.",
+            }
+        ],
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "fit",
+        "interpretation": interpretation,
+    }
+
+    flags = validate_position_alignment([answer], facts)
+
+    assert any(expected_flag in item for item in flags) if expected_flag else flags == []
+
+
+def test_yes_no_opposite_polarity_is_not_hidden_by_a_later_uncertainty_phrase():
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "maj_00_fool", "reversed": False}],
+        positions=[
+            {
+                "n": 1,
+                "id": "position_1",
+                "title": "Ответ",
+                "meaning": "Тон ответа определяется картой.",
+            }
+        ],
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "fit",
+        "interpretation": "Скорее нет. Хотя многое зависит от дальнейших обстоятельств.",
+    }
+
+    flags = validate_position_alignment([answer], facts)
+
+    assert any("противоречит сигналу yes_no" in item for item in flags)
+
+
+def test_position_alignment_checks_obstacle_help_and_goal_roles():
+    positions = [
+        {"n": 1, "id": "position_1", "title": "Препятствие", "meaning": "Что мешает"},
+        {"n": 2, "id": "position_2", "title": "Помощь", "meaning": "Что помогает"},
+        {"n": 3, "id": "position_3", "title": "Цель", "meaning": "К чему вы стремитесь"},
+    ]
+    draws = [
+        {"position_n": 1, "card_id": "candles_05", "reversed": False},
+        {"position_n": 2, "card_id": "coins_lord", "reversed": False},
+        {"position_n": 3, "card_id": "maj_01_magician", "reversed": False},
+    ]
+    facts = build_reading_facts(draws, positions=positions)
+    answers = [
+        {
+            "position_id": item["position_id"],
+            "position_fit": "fit",
+            "interpretation": "Общее описание карты.",
+        }
+        for item in facts["positions"]
+    ]
+
+    flags = validate_position_alignment(answers, facts)
+    assert any("не названо конкретное препятствие" in item for item in flags)
+    assert any("не назван конкретный ресурс" in item for item in flags)
+    assert any("не раскрывает цель или направление" in item for item in flags)
+
+
+def test_position_alignment_does_not_confuse_foundation_with_help_but_checks_separation():
+    positions = [
+        {
+            "n": 1,
+            "id": "position_1",
+            "title": "Снизу: основание / подсознание",
+            "meaning": "Что лежит в основе ситуации и какие скрытые ресурсы влияют на неё.",
+        },
+        {
+            "n": 2,
+            "id": "position_2",
+            "title": "Что вас разделяет",
+            "meaning": "Главная помеха между сторонами.",
+        },
+    ]
+    facts = build_reading_facts(
+        [
+            {"position_n": 1, "card_id": "coins_03", "reversed": False},
+            {"position_n": 2, "card_id": "candles_05", "reversed": False},
+        ],
+        positions=positions,
+    )
+    answers = [
+        {
+            "position_id": item["position_id"],
+            "position_fit": "fit",
+            "interpretation": "Карта показывает отдельный аспект ситуации.",
+        }
+        for item in facts["positions"]
+    ]
+
+    flags = validate_position_alignment(answers, facts)
+
+    assert not any("Снизу: основание" in item and "ресурс" in item for item in flags)
+    assert any("Что вас разделяет" in item and "препятствие" in item for item in flags)
+
+
+def test_separation_position_accepts_an_explicit_statement_that_no_conflict_is_visible():
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "teacups_lady", "reversed": False}],
+        positions=[
+            {
+                "n": 1,
+                "id": "position_1",
+                "title": "Что вас разделяет",
+                "meaning": "Препятствия и расхождения.",
+            }
+        ],
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "fit",
+        "interpretation": (
+            "Различие в потребности в эмоциональной безопасности заметно, "
+            "но явного конфликта или серьёзных разногласий нет."
+        ),
+    }
+
+    assert validate_position_alignment([answer], facts) == []
+
+
+def test_position_fit_tension_is_suppressed_when_reversed_card_explains_obstacle():
+    positions = [
+        {"n": 1, "id": "position_1", "title": "Препятствие", "meaning": "Что мешает"},
+    ]
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "teacups_09", "reversed": True}],
+        positions=positions,
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "tension",
+        "interpretation": (
+            "Препятствие — поверхностное удовлетворение и завышенные ожидания: "
+            "желаемое может не принести радости."
+        ),
+    }
+
+    flags = validate_position_alignment([answer], facts)
+
+    assert flags == []
+
+
+def test_hidden_resources_in_foundation_meaning_do_not_turn_it_into_a_help_position():
+    focus = _position_reading_focus(
+        "Снизу: основание / подсознание",
+        "Скрытые мотивы и ресурсы, которые влияют на ситуацию.",
+    )
+
+    assert "Назови конкретный ресурс или поддержку" not in focus
+
+
+def test_month_position_does_not_require_a_lexical_role_marker():
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "maj_11_justice", "reversed": True}],
+        positions=[
+            {
+                "n": 1,
+                "id": "position_1",
+                "title": "Месяц 3",
+                "meaning": "Тема третьего месяца годового цикла.",
+            }
+        ],
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "tension",
+        "interpretation": (
+            "Возможно возникнут ситуации с неравными условиями или уклонением от ответственности."
+        ),
+    }
+
+    assert validate_position_alignment([answer], facts) == []
+
+
+def test_goal_and_advice_roles_accept_natural_language_without_literal_role_words():
+    positions = [
+        {
+            "n": 1,
+            "id": "position_1",
+            "title": "Цель / лучший исход",
+            "meaning": "К чему стоит стремиться.",
+        },
+        {
+            "n": 2,
+            "id": "position_2",
+            "title": "Совет",
+            "meaning": "Что делать или каким подходом пользоваться.",
+        },
+    ]
+    facts = build_reading_facts(
+        [
+            {"position_n": 1, "card_id": "coins_02", "reversed": False},
+            {"position_n": 2, "card_id": "maj_17_star", "reversed": True},
+        ],
+        positions=positions,
+    )
+    answers = [
+        {
+            "position_id": "position_1",
+            "position_fit": "fit",
+            "interpretation": "К лучшему исходу стоит стремиться через баланс ресурсов и гибкость.",
+        },
+        {
+            "position_id": "position_2",
+            "position_fit": "unclear",
+            "interpretation": (
+                "Сейчас уместно взять паузу для восстановления сил и пересмотра надежд."
+            ),
+        },
+    ]
+
+    flags = validate_position_alignment(answers, facts)
+
+    assert flags == []
+
+
+@pytest.mark.parametrize(
+    "interpretation",
+    [
+        "Напряжение возникает из-за завышенных ожиданий и временных задержек.",
+        "Карта помогает через поддержку близких и возможность договориться.",
+    ],
+)
+def test_crossing_position_accepts_either_a_grounded_obstacle_or_help(interpretation):
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "maj_19_sun", "reversed": True}],
+        positions=[
+            {
+                "n": 1,
+                "id": "position_1",
+                "title": "Пересечение",
+                "meaning": "Что вызывает или усложняет ситуацию (помощь или помеха).",
+            }
+        ],
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "tension",
+        "interpretation": interpretation,
+    }
+
+    assert validate_position_alignment([answer], facts) == []
 
 
 @pytest.mark.parametrize(
@@ -444,6 +920,27 @@ def test_manual_text_validation_clears_only_corrected_blockers():
 
     assert [flag["code"] for flag in corrected] == ["story_evidence_missing"]
     assert any(flag["code"] == "unsupported_name" for flag in still_bad)
+
+
+def test_manual_text_edit_cannot_clear_field_length_blocker_by_shortening_other_text():
+    previous = [
+        {
+            "severity": "blocker",
+            "code": "too_long",
+            "where": "position_situation",
+            "detail": "620 > 500",
+            "message": "Поле ситуации превышает лимит.",
+        }
+    ]
+
+    result = validate_manual_text(
+        "Сокращённый общий текст " + "y" * 1400,
+        2500,
+        previous,
+        previous_text="x" * 2000,
+    )
+
+    assert result == previous
 
 
 def test_structured_reading_allows_headroom_above_prompt_targets():
@@ -1015,3 +1512,93 @@ def test_pipeline_repairs_only_the_field_with_a_false_numeric_claim(monkeypatch)
     assert len(result["raw_model_responses"]) == 2
     assert "Число 4 повторяется" not in result["text"]
     assert not any("число 4" in flag.lower() for flag in result["flags"])
+
+
+def test_pipeline_repairs_false_major_arcana_distribution_claim(monkeypatch):
+    draws = sample_draws()
+    initial = {
+        "positions": [
+            {
+                "position_id": position["id"],
+                "card_id": draw["card_id"],
+                "orientation": "reversed" if draw["reversed"] else "upright",
+                "interpretation": (
+                    "В раскладе три Старших аркана, поэтому тема становится судьбоносной."
+                    if position["n"] == 1
+                    else f"Позиция {position['n']} раскрывает отдельную сторону вопроса."
+                ),
+                "position_fit": "fit",
+            }
+            for position, draw in zip(WHAT_WILL_HAPPEN_POSITIONS, draws, strict=True)
+        ],
+        "synthesis": "В раскладе соседствуют несколько самостоятельных тем.",
+        "advice": "Сопоставьте факты перед следующим шагом.",
+    }
+    calls = []
+
+    def fake_chat(self, messages, *, schema=None):
+        calls.append(schema)
+        if len(calls) == 1:
+            return json.dumps(initial, ensure_ascii=False)
+        assert schema["required"] == ["position_situation"]
+        return json.dumps(
+            {"position_situation": "В раскладе заметны несколько самостоятельных тем."},
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
+    result = interpret_structured_reading(
+        {"question": "Что происходит?", "draws": draws, "deck": "jane_austen"}
+    )
+
+    assert result["calls"] == 2
+    assert "три Старших аркана" not in result["text"]
+    assert not any("преобладании Старших арканов" in flag for flag in result["flags"])
+
+
+def test_saved_custom_positions_override_catalog_spread_positions(monkeypatch):
+    def unexpected_catalog_resolution(*_args, **_kwargs):
+        raise AssertionError("saved admin positions must take precedence over catalog positions")
+
+    def fake_chat(_self, messages, *, schema=None):
+        marker = (
+            "Данные для интерпретации (счёт и сюжетные сведения сюда не входят):\n"
+            "Фон расклада — готовая справочная формулировка, если порог сработал.\n"
+        )
+        writer_facts = json.loads(messages[1]["content"].split(marker, 1)[1])
+        return json.dumps(
+            {
+                "positions": [
+                    {
+                        "position_id": item["position_id"],
+                        "card_id": item["card_id"],
+                        "orientation": item["orientation"],
+                        "interpretation": "Карта описывает отдельный аспект вопроса.",
+                        "position_fit": "fit",
+                    }
+                    for item in writer_facts["positions"]
+                ],
+                "synthesis": "В раскладе соседствуют несколько самостоятельных тем.",
+                "advice": "Сопоставьте факты перед следующим шагом.",
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(
+        "app.services.structured_reading.resolve_spread_positions",
+        unexpected_catalog_resolution,
+    )
+    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
+    result = interpret_structured_reading(
+        {
+            "question": "Как рассмотреть ситуацию?",
+            "deck": "jane_austen",
+            "spread_id": "one_card",
+            "positions": [
+                {"n": 1, "title": "Изменённая ведущим позиция", "meaning": "Особый фокус"}
+            ],
+            "draws": [{"position_n": 1, "card_id": "candles_01", "reversed": False}],
+        }
+    )
+
+    assert result["facts"]["positions"][0]["position_title"] == "Изменённая ведущим позиция"

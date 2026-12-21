@@ -1,7 +1,7 @@
 import asyncio
 
 import bot.telegram as telegram
-from bot.telegram import split_telegram_text
+from bot.telegram import feedback_keyboard, split_telegram_text
 
 
 def test_telegram_chunks_preserve_text_and_limit():
@@ -16,6 +16,15 @@ def test_telegram_chunks_preserve_text_and_limit():
 def test_long_single_word_is_split():
     chunks = split_telegram_text("x" * 250, limit=100)
     assert [len(chunk) for chunk in chunks] == [100, 100, 50]
+
+
+def test_feedback_keyboard_has_three_explicit_self_report_options():
+    keyboard = feedback_keyboard(123)
+    assert [button.callback_data for button in keyboard.inline_keyboard[0]] == [
+        "feedback:123:matched",
+        "feedback:123:partially",
+        "feedback:123:not_matched",
+    ]
 
 
 def test_client_sender_preserves_only_renderer_supplied_html(monkeypatch):

@@ -73,7 +73,8 @@ async def notify_new_request(
                 InlineKeyboardButton(
                     text="Открыть заявку",
                     web_app=WebAppInfo(
-                        url=f"{settings.miniapp_url.rstrip('/')}?request={request_id}"
+                        url=(settings.miniapp_admin_url or settings.miniapp_url).rstrip("/")
+                        + f"?request={request_id}"
                     ),
                 )
             ]
@@ -90,16 +91,41 @@ async def notify_new_request(
 
 
 async def send_client_message(
-    telegram_id: int, text: str, *, html_chunks: list[str] | None = None
+    telegram_id: int,
+    text: str,
+    *,
+    html_chunks: list[str] | None = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> None:
     bot = make_bot()
     try:
         chunks = html_chunks if html_chunks is not None else split_telegram_text(text)
-        for chunk in chunks:
+        for index, chunk in enumerate(chunks):
             safe_chunk = chunk if html_chunks is not None else html.escape(chunk)
-            await bot.send_message(telegram_id, safe_chunk)
+            if index == len(chunks) - 1 and reply_markup:
+                await bot.send_message(telegram_id, safe_chunk, reply_markup=reply_markup)
+            else:
+                await bot.send_message(telegram_id, safe_chunk)
     finally:
         await bot.session.close()
+
+
+def feedback_keyboard(request_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Совпало", callback_data=f"feedback:{request_id}:matched"
+                ),
+                InlineKeyboardButton(
+                    text="Частично", callback_data=f"feedback:{request_id}:partially"
+                ),
+                InlineKeyboardButton(
+                    text="Не совпало", callback_data=f"feedback:{request_id}:not_matched"
+                ),
+            ]
+        ]
+    )
 
 
 async def notify_admin_failure(request_id: int, reason: str) -> None:

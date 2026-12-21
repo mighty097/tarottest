@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-from app.db import Base, Draw, Interpretation, Job, TarotRequest, User
+from app.db import Base, Draw, Feedback, Interpretation, Job, TarotRequest, User
 
 
 def test_retention_deletes_expired_request_data(tmp_path, monkeypatch):
@@ -26,6 +26,7 @@ def test_retention_deletes_expired_request_data(tmp_path, monkeypatch):
         request.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=40)
         db.add(Draw(request_id=request.id, position_n=1, card_id="card"))
         db.add(Interpretation(request_id=request.id, version=1, text="text"))
+        db.add(Feedback(request_id=request.id, user_id=owner.id, rating="matched"))
         db.add(Job(type="interpret", payload={"request_id": request.id}, status="done"))
         db.commit()
     deleted = retention.cleanup_expired_records()
@@ -34,6 +35,7 @@ def test_retention_deletes_expired_request_data(tmp_path, monkeypatch):
         assert db.scalar(select(TarotRequest.id)) is None
         assert db.scalar(select(Draw.id)) is None
         assert db.scalar(select(Interpretation.id)) is None
+        assert db.scalar(select(Feedback.id)) is None
         assert db.scalar(select(Job.id)) is None
         assert db.scalar(select(User.id)) is None
     engine.dispose()

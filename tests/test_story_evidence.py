@@ -1,6 +1,9 @@
+from pathlib import Path
+
 import app.services.ollama as ollama_module
 from app.services.catalog import catalog
 from app.services.ollama import OllamaClient, interpret_with_ollama
+from app.services.reading_facts_reference import load_data, validate_response
 from app.services.reading_validation import validate_reading_claims
 from app.services.story_evidence import (
     build_story_layer,
@@ -126,6 +129,34 @@ def test_story_draft_guard_rejects_character_and_novel_claims():
     assert any("Сьюзен Прайс" in flag for flag in flags)
     assert any("Полковник Брэндон" in flag for flag in flags)
     assert any("Уильямом Прайсом" in flag for flag in flags)
+
+
+def test_story_language_validator_does_not_flag_generic_scenario_word():
+    data = load_data(Path(__file__).resolve().parents[1] / "data")
+    facts = {"positions": [{"key": "pos_1"}], "motifs": []}
+    response = {
+        "positions": {"pos_1": "Возможный сценарий развития проекта остаётся открытым."},
+        "synthesis": "В раскладе соседствуют две темы.",
+        "advice": "Проверьте факты.",
+    }
+
+    flags = validate_response(facts, response, data, data["spec"]["limits"])
+
+    assert not any(flag["code"] == "plot_language" for flag in flags)
+
+
+def test_story_language_validator_still_flags_explicit_plot_words():
+    data = load_data(Path(__file__).resolve().parents[1] / "data")
+    facts = {"positions": [{"key": "pos_1"}], "motifs": []}
+    response = {
+        "positions": {"pos_1": "Сюжет романа раскрывает сцену встречи героев."},
+        "synthesis": "В раскладе соседствуют две темы.",
+        "advice": "Проверьте факты.",
+    }
+
+    flags = validate_response(facts, response, data, data["spec"]["limits"])
+
+    assert any(flag["code"] == "plot_language" for flag in flags)
 
 
 def test_numeric_validator_rejects_false_same_number_claim():

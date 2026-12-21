@@ -8,14 +8,14 @@ dependencies = [
   "uvicorn[standard]==0.58.0",
   "sqlalchemy==2.1.10",
   "alembic==1.20.1",
-  "pydantic-settings==2.12.0",
+  "pydantic-settings==2.14.2",
   "httpx==0.28.1",
   "aiogram[proxy]==3.34.0",
 ]
 
 [project.optional-dependencies]
 worker = ["numpy==2.3.5"]
-dev = ["pytest==9.0.2", "pytest-asyncio==1.3.0", "httpx2==2.18.1", "ruff==0.14.10", "mypy==1.19.1", "pre-commit==4.5.1"]
+dev = ["pytest==9.0.3", "pytest-asyncio==1.3.0", "httpx2==2.18.1", "ruff==0.14.10", "mypy==1.19.1", "pre-commit==4.5.1"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

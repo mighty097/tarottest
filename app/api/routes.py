@@ -14,14 +14,19 @@ from app.api.deps import current_user, get_db, require_admin
 from app.core.config import get_settings
 from app.core.security import validate_init_data, worker_auth
 from app.core.states import RequestStatus, transition
-from app.db import AuditLog, Draw, Interpretation, Job, Setting, TarotRequest, User
+from app.db import AuditLog, Draw, Feedback, Interpretation, Job, Setting, TarotRequest, User
 from app.services.catalog import available_decks, catalog
 from app.services.lab_run_log import append_lab_run
-from app.services.queue import claim, enqueue
+from app.services.queue import claim, enqueue, fail_expired_jobs
 from app.services.reading_stats import build_edit_stats
 from app.services.validation import SpreadPosition
 from app.worker.engine import is_crisis, is_sensitive
-from bot.telegram import notify_admin_failure, notify_new_request, send_client_message
+from bot.telegram import (
+    feedback_keyboard,
+    notify_admin_failure,
+    notify_new_request,
+    send_client_message,
+)
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -155,6 +160,8 @@ def _interpretation_job_payload(
         ],
         "runtime_settings": runtime_settings,
     }
+    if owner and owner.personalization_enabled:
+        payload["personalization_enabled"] = True
     if candidate_spread_id is None:
         payload["positions"] = spread.get("positions", [])
     if hint.strip():
@@ -217,6 +224,7 @@ class LabReadingInput(BaseModel):
 
 
 class CompleteJob(BaseModel):
+    attempts: int = Field(ge=1)
     result: dict = Field(default_factory=dict)
     error: str | None = None
 
@@ -459,6 +467,9 @@ def forget_user_data(telegram_id: int, db: Session) -> None:
     requests = db.scalars(select(TarotRequest).where(TarotRequest.user_id == owner.id)).all()
     request_ids = [item.id for item in requests]
     if request_ids:
+        db.query(Feedback).filter(Feedback.request_id.in_(request_ids)).delete(
+            synchronize_session=False
+        )
         db.query(AuditLog).filter(AuditLog.request_id.in_(request_ids)).delete(
             synchronize_session=False
         )
@@ -474,6 +485,7 @@ def forget_user_data(telegram_id: int, db: Session) -> None:
             synchronize_session=False
         )
     db.query(AuditLog).filter(AuditLog.actor_id == telegram_id).delete(synchronize_session=False)
+    db.query(Feedback).filter(Feedback.user_id == owner.id).delete(synchronize_session=False)
     db.delete(owner)
     db.commit()
 
@@ -744,7 +756,8 @@ def update_draft(
     )
     previous_text = item.text
     item.text = body.text
-    item.telegram_html = None
+    if body.text != previous_text:
+        item.telegram_html = None
     from app.services.reading_facts_reference import validate_manual_text
 
     item.flag_details = validate_manual_text(
@@ -753,7 +766,11 @@ def update_draft(
     item.flags = [flag["message"] for flag in item.flag_details]
     audit(db, "draft_updated", request_id, user["user"]["id"])
     db.commit()
-    return {"saved": True}
+    return {
+        "saved": True,
+        "flags": item.flags,
+        "flag_details": item.flag_details or [],
+    }
 
 
 @router.post("/admin/requests/{request_id}/send")
@@ -779,7 +796,12 @@ async def send_interpretation(
             409, "Сначала исправьте блокирующие замечания или перегенерируйте черновик"
         )
     try:
-        await send_client_message(owner.telegram_id, item.text, html_chunks=item.telegram_html)
+        await send_client_message(
+            owner.telegram_id,
+            item.text,
+            html_chunks=item.telegram_html,
+            reply_markup=feedback_keyboard(request_id),
+        )
     except Exception as exc:
         request.failure_reason = (
             "Не удалось отправить сообщение: пользователь мог заблокировать бота"
@@ -936,8 +958,34 @@ def run_reading_lab(
 
 
 @router.get("/worker/jobs", dependencies=[Depends(worker_auth)])
-def next_job(db: Session = Depends(get_db)):
-    job = claim(db, get_settings().worker_lease_seconds)
+async def next_job(db: Session = Depends(get_db)):
+    settings = get_settings()
+    expired_jobs = fail_expired_jobs(db, settings.worker_lease_seconds)
+    failed_requests: list[TarotRequest] = []
+    active_jobs = db.scalars(
+        select(Job).where(Job.status.in_(["queued", "running"]))
+    ).all()
+    active_request_ids = {
+        active.payload.get("request_id")
+        for active in active_jobs
+        if active.payload.get("request_id") is not None
+    }
+    for expired_job in expired_jobs:
+        request = db.get(TarotRequest, expired_job.payload.get("request_id"))
+        if request and request.id not in active_request_ids and request.status in {
+            RequestStatus.SPREAD_PENDING.value,
+            RequestStatus.INTERPRETING.value,
+        }:
+            request.status = transition(request.status, RequestStatus.FAILED).value
+            request.failure_reason = expired_job.last_error
+            audit(db, "job_failed", request.id)
+            failed_requests.append(request)
+    if expired_jobs:
+        db.commit()
+        for request in failed_requests:
+            await notify_admin_failure(request.id, request.failure_reason or "Worker task failed")
+
+    job = claim(db, settings.worker_lease_seconds)
     if not job:
         db.commit()
         return None
@@ -985,6 +1033,46 @@ def next_job(db: Session = Depends(get_db)):
                 ],
             }
         )
+        if owner and request is not None and owner.personalization_enabled:
+            history_rows = db.scalars(
+                select(TarotRequest)
+                .where(
+                    TarotRequest.user_id == owner.id,
+                    TarotRequest.id != request.id,
+                    TarotRequest.status == RequestStatus.SENT.value,
+                )
+                .order_by(TarotRequest.created_at.desc())
+                .limit(5)
+            ).all()
+            history = []
+            for previous in history_rows:
+                previous_draws = db.scalars(
+                    select(Draw)
+                    .where(Draw.request_id == previous.id)
+                    .order_by(Draw.position_n)
+                ).all()
+                previous_feedback = db.scalar(
+                    select(Feedback).where(Feedback.request_id == previous.id)
+                )
+                history.append(
+                    {
+                        "date": previous.created_at.date().isoformat(),
+                        "spread": (previous.spread_json or {}).get("name_ru")
+                        or (previous.spread_json or {}).get("name", "Свободный расклад"),
+                        "cards": [
+                            {
+                                "card_id": draw.card_id,
+                                "orientation": "reversed" if draw.reversed else "upright",
+                            }
+                            for draw in previous_draws
+                        ],
+                        "feedback": (
+                            previous_feedback.rating if previous_feedback else "not_provided"
+                        ),
+                    }
+                )
+            payload["personalization_enabled"] = True
+            payload["personalization_history"] = history
     runtime = db.get(Setting, "runtime")
     if runtime:
         payload["runtime_settings"] = runtime.value
@@ -998,6 +1086,8 @@ async def complete_job(job_id: int, body: CompleteJob, db: Session = Depends(get
     job = db.get(Job, job_id)
     if not job or job.status != "running":
         raise HTTPException(404, "Активная задача не найдена")
+    if job.attempts != body.attempts:
+        raise HTTPException(409, "Lease задачи уже передан другому запуску worker")
     request = db.get(TarotRequest, job.payload.get("request_id"))
     if body.error:
         job.last_error = body.error[:1000]

@@ -44,11 +44,13 @@ def load_data(data_dir):
 
 
 # ----------------------------------------------------------------------------- факты
-def _count(cards):
+def _count(cards, orientations=None):
     suits: dict[str, int] = {}
     ranks: dict[str, int] = {}
+    rank_orientations: dict[str, dict[str, int]] = {}
     majors = courts = numeric = 0
-    for c in cards:
+    orientations = orientations or ["upright"] * len(cards)
+    for c, orientation in zip(cards, orientations, strict=True):
         if c["arcana"] == "major":
             majors += 1
             continue
@@ -56,6 +58,8 @@ def _count(cards):
         if c["number"]:
             numeric += 1
             ranks[str(c["number"])] = ranks.get(str(c["number"]), 0) + 1
+            bucket = rank_orientations.setdefault(str(c["number"]), {"upright": 0, "reversed": 0})
+            bucket[orientation] += 1
         else:
             courts += 1
     return {
@@ -66,6 +70,7 @@ def _count(cards):
         "numeric": numeric,
         "suits": suits,
         "ranks": ranks,
+        "rank_orientations": rank_orientations,
     }
 
 
@@ -73,10 +78,35 @@ def _background(counts, spec):
     lines, motifs = [], []
     nm = spec["number_motif"]
     for rank, n in sorted(counts["ranks"].items(), key=lambda kv: int(kv[0])):
-        if n >= nm["min_count"]:
-            line = nm["template"].format(rank=RANK_RU[int(rank)], n=n, phrase=nm["phrases"][rank])
+        orientation_counts = counts.get("rank_orientations", {}).get(
+            rank, {"upright": n, "reversed": 0}
+        )
+        present_orientations = [
+            orientation for orientation, count in orientation_counts.items() if count > 0
+        ]
+        # A mixed group must not inherit either orientation's rank phrase.
+        # Keep the cards' individual meanings, but omit this aggregate motif.
+        if n >= nm["min_count"] and len(present_orientations) == 1:
+            if present_orientations[0] == "reversed":
+                orientation = "reversed"
+                phrase = (
+                    "повтор ранга в перевёрнутом положении; трактуйте его через "
+                    "перевёрнутые значения карт"
+                )
+            else:
+                orientation = "upright"
+                phrase = nm["phrases"][rank]
+            line = nm["template"].format(rank=RANK_RU[int(rank)], n=n, phrase=phrase)
             lines.append(line)
-            motifs.append({"type": "rank", "key": int(rank), "count": n, "line": line})
+            motifs.append(
+                {
+                    "type": "rank",
+                    "key": int(rank),
+                    "count": n,
+                    "orientation": orientation,
+                    "line": line,
+                }
+            )
     sf = spec["suit_focus"]
     for suit, n in sorted(counts["suits"].items(), key=lambda kv: (-kv[1], kv[0])):
         if counts["minors"] and n >= sf["min_count"] and n / counts["minors"] >= sf["min_share"]:
@@ -136,7 +166,7 @@ def build_reading_facts(data, spread_id, draw, *, clarifier=False):
                 "art_line": c.get("art_line"),
             }
         )
-    counts = _count(cards)
+    counts = _count(cards, ["reversed" if d.get("reversed") else "upright" for d in draw])
     background, motifs = _background(counts, data["spec"])
     return {
         "spread": {"id": spread["id"], "name_ru": spread["name_ru"], "clarifier": clarifier},
@@ -195,7 +225,7 @@ def build_response_schema(facts, limits):
 
 
 # ----------------------------------------------------------------------------- проверки
-def validate_response(facts, resp, data, limits):
+def validate_response(facts, resp, data, limits, *, check_number_language=True):
     """Возвращает blocker/review flags с кодом, местом и подробностями."""
     flags = []
 
@@ -239,7 +269,9 @@ def validate_response(facts, resp, data, limits):
             m = p.search(text)
             if m:
                 add("review", "plot_language", where, m.group(0))
-        if not any(motif.get("type") == "rank" for motif in facts["motifs"]):
+        if check_number_language and not any(
+            motif.get("type") == "rank" for motif in facts["motifs"]
+        ):
             for p in numlang:
                 m = p.search(text)
                 if m:
@@ -277,14 +309,14 @@ def validate_manual_text(text, max_chars, previous_flags, previous_text=""):
                     "message": f"В тексте осталось неподтверждённое имя: {match.group(0)}.",
                 }
             )
-    if len(text) >= len(previous_text) and any(
-        flag.get("code") == "too_long" for flag in previous_flags
-    ):
-        result.extend(
-            flag
-            for flag in previous_flags
-            if flag.get("severity") == "blocker" and flag.get("code") == "too_long"
-        )
+    # The editor submits one flattened string, so it is impossible to prove
+    # that a specific structured field is now within its own limit. Never clear
+    # a field-level length blocker based on the total text length changing.
+    result.extend(
+        flag
+        for flag in previous_flags
+        if flag.get("severity") == "blocker" and flag.get("code") == "too_long"
+    )
     return result
 
 

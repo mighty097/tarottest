@@ -1,8 +1,13 @@
 import asyncio
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
 
 from app.api import routes
 from app.core.states import RequestStatus
-from app.db import Draw, Interpretation, Job, Setting, TarotRequest, User
+from app.db import Draw, Feedback, Interpretation, Job, Setting, TarotRequest, User
 from app.services.catalog import catalog
 
 
@@ -52,6 +57,77 @@ def test_start_interpretation_queues_complete_catalog_spread_context(database, m
         assert job.payload["draws"][1]["reversed"] is True
         assert job.payload["runtime_settings"]["temperature"] == 0.45
         assert job.payload["runtime_settings"]["ollama_chat_model"] == "qwen3.5:9b"
+
+
+def test_worker_includes_only_opted_in_users_compact_history(database, monkeypatch):
+    monkeypatch.setattr(
+        routes,
+        "get_settings",
+        lambda: SimpleNamespace(worker_lease_seconds=60, ollama_chat_model="qwen3.5:9b"),
+    )
+    with database() as db:
+        owner = User(telegram_id=543229, first_name="Пользователь", personalization_enabled=True)
+        other_owner = User(telegram_id=543230, first_name="Другой пользователь")
+        db.add(owner)
+        db.add(other_owner)
+        db.flush()
+        previous = TarotRequest(
+            user_id=owner.id,
+            status=RequestStatus.SENT.value,
+            question="Этот текст не должен попасть в память модели",
+            spread_json={"name_ru": "Три карты"},
+        )
+        current = TarotRequest(
+            user_id=owner.id,
+            status=RequestStatus.INTERPRETING.value,
+            question="Новый вопрос",
+            spread_json={"name_ru": "Новый расклад", "positions": [{"n": 1, "title": "Суть"}]},
+        )
+        other_previous = TarotRequest(
+            user_id=other_owner.id,
+            status=RequestStatus.SENT.value,
+            question="Чужой вопрос",
+            spread_json={"name_ru": "Чужой расклад"},
+        )
+        db.add_all([previous, current, other_previous])
+        db.flush()
+        db.add_all(
+            [
+                Draw(request_id=previous.id, position_n=1, card_id="candles_01", reversed=True),
+                Draw(request_id=current.id, position_n=1, card_id="coins_02", reversed=False),
+                Draw(
+                    request_id=other_previous.id,
+                    position_n=1,
+                    card_id="coins_03",
+                    reversed=False,
+                ),
+                Feedback(
+                    request_id=previous.id,
+                    user_id=owner.id,
+                    rating="partially",
+                ),
+                Job(
+                    type="interpret",
+                    payload={"request_id": current.id},
+                    status="queued",
+                    attempts=0,
+                ),
+            ]
+        )
+        db.flush()
+
+        result = asyncio.run(routes.next_job(db))
+        history = result["payload"]["personalization_history"]
+
+        assert result["payload"]["personalization_enabled"] is True
+        assert len(history) == 1
+        assert history[0]["spread"] == "Три карты"
+        assert history[0]["cards"] == [
+            {"card_id": "candles_01", "orientation": "reversed"}
+        ]
+        assert history[0]["feedback"] == "partially"
+        assert "Этот текст" not in str(history)
+        assert "Чужой" not in str(history)
 
 
 def test_regeneration_reuses_saved_spread_cards_and_includes_admin_hint(database, monkeypatch):
@@ -145,7 +221,9 @@ def test_worker_result_persists_structured_facts_flags_and_metrics(database):
             ],
             "flags": ["Справочная информация."],
         }
-        asyncio.run(routes.complete_job(job.id, routes.CompleteJob(result=result), db))
+        asyncio.run(
+            routes.complete_job(job.id, routes.CompleteJob(attempts=1, result=result), db)
+        )
         saved = db.query(Interpretation).filter_by(request_id=request.id).one()
         db.refresh(request)
 
@@ -157,3 +235,114 @@ def test_worker_result_persists_structured_facts_flags_and_metrics(database):
         assert saved.generated_text == result["text"]
         assert request.status == RequestStatus.DRAFT_READY.value
         assert saved.status == "draft"
+
+
+def test_stale_worker_cannot_complete_reclaimed_job(database):
+    with database() as db:
+        job = Job(
+            type="propose_spread",
+            payload={"request_id": 987654},
+            status="running",
+            attempts=2,
+        )
+        db.add(job)
+        db.flush()
+
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(
+                routes.complete_job(
+                    job.id,
+                    routes.CompleteJob(attempts=1, result={"spread": {}, "flags": []}),
+                    db,
+                )
+            )
+
+        assert exc_info.value.status_code == 409
+        assert job.status == "running"
+
+
+def test_saving_unchanged_draft_preserves_structured_telegram_html(database, monkeypatch):
+    monkeypatch.setattr(routes, "require_admin", lambda _user: None)
+    with database() as db:
+        owner = User(telegram_id=543222, first_name="Ирина")
+        db.add(owner)
+        db.flush()
+        request = TarotRequest(
+            user_id=owner.id,
+            status=RequestStatus.DRAFT_READY.value,
+            question="Что важно учесть?",
+            deck="jane_austen",
+        )
+        db.add(request)
+        db.flush()
+        item = Interpretation(
+            request_id=request.id,
+            version=1,
+            text="Сохранённый текст",
+            telegram_html=["<b>Сохранённый текст</b>"],
+            flag_details=[],
+            flags=[],
+        )
+        db.add(item)
+        db.flush()
+
+        saved = routes.update_draft(
+            request.id,
+            routes.DraftUpdate(text="Сохранённый текст"),
+            {"user": {"id": 1}},
+            db,
+        )
+
+        assert saved["saved"] is True
+        assert item.telegram_html == ["<b>Сохранённый текст</b>"]
+
+        routes.update_draft(
+            request.id,
+            routes.DraftUpdate(text="Изменённый текст"),
+            {"user": {"id": 1}},
+            db,
+        )
+        assert item.telegram_html is None
+
+
+def test_worker_poll_fails_request_after_final_lease_expiry(database, monkeypatch):
+    notified = []
+
+    async def notify_failure(request_id, reason):
+        notified.append((request_id, reason))
+
+    monkeypatch.setattr(
+        routes,
+        "get_settings",
+        lambda: SimpleNamespace(worker_lease_seconds=60),
+    )
+    monkeypatch.setattr(routes, "notify_admin_failure", notify_failure)
+    with database() as db:
+        owner = User(telegram_id=543223, first_name="Ольга")
+        db.add(owner)
+        db.flush()
+        request = TarotRequest(
+            user_id=owner.id,
+            status=RequestStatus.INTERPRETING.value,
+            question="Вопрос",
+        )
+        db.add(request)
+        db.flush()
+        job = Job(
+            type="interpret",
+            payload={"request_id": request.id},
+            status="running",
+            attempts=3,
+            locked_at=datetime.now(UTC) - timedelta(minutes=5),
+        )
+        db.add(job)
+        db.flush()
+
+        result = asyncio.run(routes.next_job(db))
+        db.refresh(request)
+        db.refresh(job)
+
+        assert result is None
+        assert request.status == RequestStatus.FAILED.value
+        assert job.status == "failed"
+        assert notified and notified[0][0] == request.id

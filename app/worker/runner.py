@@ -40,13 +40,15 @@ async def run() -> None:
                     else:
                         raise ValueError(f"Unknown job type: {job['type']}")
                     completed = await client.post(
-                        f"/worker/jobs/{job['id']}/complete", json={"result": result}
+                        f"/worker/jobs/{job['id']}/complete",
+                        json={"attempts": job["attempts"], "result": result},
                     )
                     completed.raise_for_status()
                 except Exception as exc:
                     log.exception("Job %s failed", job["id"])
                     failed = await client.post(
-                        f"/worker/jobs/{job['id']}/complete", json={"error": str(exc)[:1000]}
+                        f"/worker/jobs/{job['id']}/complete",
+                        json={"attempts": job["attempts"], "error": str(exc)[:1000]},
                     )
                     failed.raise_for_status()
             except Exception:

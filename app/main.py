@@ -4,9 +4,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import router
+from app.core.config import get_settings
 from app.services.retention import cleanup_expired_records
 
 log = logging.getLogger(__name__)
@@ -37,8 +39,24 @@ async def lifespan(_app: FastAPI):
                 pass
 
 
-app = FastAPI(title="Jane Austen Tarot API", version="0.1.0", lifespan=lifespan)
+production = get_settings().app_env == "production"
+app = FastAPI(
+    title="Jane Austen Tarot API",
+    version="0.1.0",
+    lifespan=lifespan,
+    docs_url=None if production else "/docs",
+    redoc_url=None if production else "/redoc",
+    openapi_url=None if production else "/openapi.json",
+)
 app.include_router(router, prefix="/api")
+if get_settings().miniapp_origin:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[get_settings().miniapp_origin],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Telegram-Init-Data", "Authorization"],
+        allow_private_network=True,
+    )
 
 miniapp_dist = Path(__file__).resolve().parents[1] / "miniapp" / "dist"
 if miniapp_dist.exists():

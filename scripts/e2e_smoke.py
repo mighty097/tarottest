@@ -18,12 +18,14 @@ os.environ.update(
         "BOT_TOKEN": "123456:test-token",
         "ADMIN_IDS": "42",
         "WORKER_TOKEN": "smoke-worker-token",
+        "INVITE_ONLY": "0",
         "MOCK_LLM": "1",
         # The global engine is intentionally in-memory; the workflow below uses its own temp DB.
         "DATABASE_URL": "sqlite:///:memory:",
     }
 )
 
+from aiogram.types import InlineKeyboardMarkup
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -75,8 +77,14 @@ def main() -> None:
     ):
         notifications.append((request_id, title))
 
-    async def capture_send(user_id: int, message: str, *, html_chunks: list[str] | None = None):
-        sent.append((user_id, "\n\n".join(html_chunks) if html_chunks else message))
+    async def capture_send(
+        telegram_id: int,
+        text: str,
+        *,
+        html_chunks: list[str] | None = None,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> None:
+        sent.append((telegram_id, "\n\n".join(html_chunks) if html_chunks else text))
 
     routes.notify_new_request = no_admin_notification
     routes.send_client_message = capture_send
@@ -105,7 +113,10 @@ def main() -> None:
             completed = client.post(
                 f"/api/worker/jobs/{proposal_job['id']}/complete",
                 headers=worker_headers,
-                json={"result": {"spread": spread, "flags": flags}},
+                json={
+                    "attempts": proposal_job["attempts"],
+                    "result": {"spread": spread, "flags": flags},
+                },
             )
             assert completed.status_code == 200, completed.text
             admin_settings = client.get("/api/admin/settings", headers=admin_headers)
@@ -148,7 +159,10 @@ def main() -> None:
             completed = client.post(
                 f"/api/worker/jobs/{interpret_job['id']}/complete",
                 headers=worker_headers,
-                json={"result": {"text": draft, "model": model, "flags": warnings}},
+                json={
+                    "attempts": interpret_job["attempts"],
+                    "result": {"text": draft, "model": model, "flags": warnings},
+                },
             )
             assert completed.status_code == 200, completed.text
             review = client.get(
@@ -166,7 +180,14 @@ def main() -> None:
             completed = client.post(
                 f"/api/worker/jobs/{retry_job['id']}/complete",
                 headers=worker_headers,
-                json={"result": {"text": retry_draft, "model": retry_model, "flags": retry_flags}},
+                json={
+                    "attempts": retry_job["attempts"],
+                    "result": {
+                        "text": retry_draft,
+                        "model": retry_model,
+                        "flags": retry_flags,
+                    },
+                },
             )
             assert completed.status_code == 200, completed.text
             review = client.get(

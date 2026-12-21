@@ -90,3 +90,29 @@ def test_sensitive_request_requires_explicit_admin_review_before_cards(database,
 
         routes.mark_sensitive_reviewed(request.id, {"user": {"id": 1}}, db)
         assert request.sensitive_reviewed is True
+
+
+def test_invite_only_rejects_uninvited_telegram_user(database, monkeypatch):
+    monkeypatch.setattr(
+        routes,
+        "get_settings",
+        lambda: SimpleNamespace(
+            invite_code="private-invite",
+            invite_only=True,
+            whitelist=set(),
+            admins={42},
+            daily_request_limit=5,
+            default_deck="jane_austen",
+        ),
+    )
+
+    with database() as db, pytest.raises(HTTPException) as exc_info:
+        asyncio.run(
+            routes.create_request(
+                routes.NewRequest(question="Вопрос"),
+                {"user": {"id": 123456, "first_name": "Тест", "username": None}},
+                db,
+            )
+        )
+
+    assert exc_info.value.status_code == 403

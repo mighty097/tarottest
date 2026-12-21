@@ -17,7 +17,9 @@ from app.core.config import get_settings
 from app.services import reading_facts_reference as v2_reference
 from app.services.catalog import catalog
 from app.services.reading_validation import (
+    validate_distribution_claims,
     validate_position_alignment,
+    validate_reading_claims,
     validate_synthesis_claims,
 )
 from app.services.story_evidence import (
@@ -114,7 +116,11 @@ def _position_reading_focus(title: str, meaning: str) -> str:
             "Дай ответ «да», «нет» или «зависит от условий» по полю yes_no карты; "
             "если значение нейтральное или отсутствует, не выдумывай определённость."
         )
-    if "что помогает" in normalized or "ресурс" in normalized or "сильная сторона" in normalized:
+    if (
+        "что помогает" in normalized
+        or "сильная сторона" in normalized
+        or re.search(r"ресурс", title.casefold())
+    ):
         additions.append(
             "Назови конкретный ресурс или поддержку, которые уже присутствуют в значении карты; "
             "не превращай возможность в гарантированный результат."
@@ -371,7 +377,10 @@ def build_reading_facts(
     raw_counts = (
         reference_facts["counts"]
         if reference_facts
-        else v2_reference._count([by_id[item["card_id"]] for item in draws])
+        else v2_reference._count(
+            [by_id[item["card_id"]] for item in draws],
+            ["reversed" if item.get("reversed") else "upright" for item in draws],
+        )
     )
     background, motifs = (
         (reference_facts["background"], reference_facts["motifs"])
@@ -623,7 +632,7 @@ def interpret_structured_reading(payload: dict) -> dict:
     spread = payload.get("spread") or {}
     spread_id = payload.get("spread_id") or spread.get("id") or spread.get("spread_id")
     clarifier = bool(payload.get("clarifier", False))
-    if not spread_id and payload.get("positions"):
+    if payload.get("positions"):
         positions = [
             {
                 "n": item["n"],
@@ -676,6 +685,16 @@ def interpret_structured_reading(payload: dict) -> dict:
         "orientation, interpretation и position_fit (fit/tension/unclear). "
         "position_fit — только краткий сигнал для администратора, "
         "а не доказательство корректности. "
+        "Ставь fit, если интерпретация отвечает роли позиции, даже если значение карты трудное "
+        "или перевёрнутое; tension — только при реальном конфликте смысла карты и роли; "
+        "unclear — если карта не даёт пригодного ответа. Не путай отрицательный тон карты "
+        "с несоответствием позиции. Для препятствия назови конкретную помеху из значения карты "
+        "либо прямо скажи, что явного препятствия не видно. Для цели назови направление или "
+        "желаемое качество; для совета — практический шаг. "
+        "В раскладе Да/Нет начни интерпретацию с явного результата: «скорее да», «скорее нет», "
+        "«зависит от условий» или «пока неясно». Если yes_no отсутствует или равен maybe, "
+        "не давай категоричного ответа. У перевёрнутой карты yes_no не является надёжным "
+        "сигналом полярности: допускается только осторожный вероятностный вывод. "
         "Не добавляй position_reason, ending_target или список неопределённостей. "
         "Синтез только сопоставляет темы или контрасты. Не строй причинную или временную цепочку "
         "между позициями, не пиши «путь от… к…», «переход к…», «позволит», «чтобы получить» "
@@ -685,6 +704,14 @@ def interpret_structured_reading(payload: dict) -> dict:
         f"Ориентиры длины: позиция {budgets['interpretation_target']}, "
         f"синтез {budgets['synthesis_target']}, совет {budgets['advice_target']} символов."
     )
+    if payload.get("personalization_enabled"):
+        system += (
+            "\nПерсональная история — только добровольно включённый контекст предпочтений. "
+            "Она не является доказательством, не предсказывает исход и не должна менять "
+            "значения карт или факты текущего расклада. Используй её лишь для мягкой настройки "
+            "тона и уровня практической конкретики. Не утверждай, что прошлые расклады "
+            "подтверждают нынешний."
+        )
     writer_facts = {
         "spread_title": facts["spread_title"],
         "positions": [
@@ -713,6 +740,31 @@ def interpret_structured_reading(payload: dict) -> dict:
         "Фон расклада — готовая справочная формулировка, если порог сработал.\n"
         + json.dumps(writer_facts, ensure_ascii=False, separators=(",", ":"))
     )
+    history = payload.get("personalization_history") or []
+    if payload.get("personalization_enabled") and history:
+        history_lines = []
+        for entry in history[:5]:
+            card_names = [
+                f"{by_id[item['card_id']]['name_ru']}"
+                f" ({'перевёрнутая' if item.get('orientation') == 'reversed' else 'прямая'})"
+                for item in entry.get("cards", [])
+                if item.get("card_id") in by_id
+            ]
+            rating = {
+                "matched": "совпало по самооценке пользователя",
+                "partially": "частично совпало по самооценке пользователя",
+                "not_matched": "не совпало по самооценке пользователя",
+                "not_provided": "оценка не оставлена",
+            }.get(entry.get("feedback", "not_provided"), "оценка не оставлена")
+            history_lines.append(
+                f"{entry.get('date', '')}: {entry.get('spread', 'расклад')}; "
+                f"карты: {', '.join(card_names)}; обратная связь: {rating}."
+            )
+        user += (
+            "\n\nДобровольно сохранённый краткий контекст прошлых раскладов "
+            "(не использовать как доказательство и не переносить прошлые выводы):\n"
+            + "\n".join(history_lines)
+        )
     hint = str(payload.get("hint", "")).strip()
     if hint:
         safe_hint = hint.replace("<", "&lt;").replace(">", "&gt;")
@@ -776,6 +828,7 @@ def interpret_structured_reading(payload: dict) -> dict:
             },
             _v2_data(),
             _v2_data()["spec"]["limits"],
+            check_number_language=False,
         )
 
     initial_fields = prose_fields(reading)
@@ -790,6 +843,8 @@ def interpret_structured_reading(payload: dict) -> dict:
         )
     for key, value in initial_fields.items():
         issues = field_issues(value)
+        issues.extend(validate_reading_claims(value, selected_cards))
+        issues.extend(validate_distribution_claims(value, selected_cards))
         if key == "synthesis":
             issues.extend(validate_synthesis_claims(value))
         if len(value) >= field_schema_limit(key):
@@ -800,6 +855,24 @@ def interpret_structured_reading(payload: dict) -> dict:
         if issues:
             targeted_issues.setdefault(key, []).extend(issues)
             targeted_issues[key] = list(dict.fromkeys(targeted_issues[key]))
+    initial_position_answers = [
+        item.model_dump(exclude={"position_reason", "ending_target"}, exclude_defaults=True)
+        for item in reading.positions
+    ]
+    for alignment_issue in validate_position_alignment(initial_position_answers, facts):
+        matching = next(
+            (
+                item
+                for item in facts["positions"]
+                if alignment_issue.startswith(f"Позиция «{item['position_title']}»")
+            ),
+            None,
+        )
+        if matching:
+            key = f"position_{matching['position_id']}"
+            targeted_issues.setdefault(key, []).append(alignment_issue)
+    for key in list(targeted_issues):
+        targeted_issues[key] = list(dict.fromkeys(targeted_issues[key]))
     repair_flags: list[str] = []
     calls = 1
     if targeted_issues:
@@ -902,6 +975,10 @@ def interpret_structured_reading(payload: dict) -> dict:
     for key, value in final_fields.items():
         for story_issue in validate_story_draft(value, story_layer):
             add_flag("blocker", "unsupported_story_name", key, story_issue, story_issue)
+        claim_flags = validate_reading_claims(value, selected_cards)
+        claim_flags.extend(validate_distribution_claims(value, selected_cards))
+        for claim_issue in claim_flags:
+            add_flag("review", "card_distribution_claim", key, claim_issue, claim_issue)
     for synthesis_issue in validate_synthesis_claims(reading.synthesis):
         add_flag("review", "synthesis_causality", "synthesis", synthesis_issue, synthesis_issue)
     for repair_issue in repair_flags:

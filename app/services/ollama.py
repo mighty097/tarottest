@@ -1,3 +1,4 @@
+import hashlib
 import html
 import json
 import re
@@ -81,6 +82,25 @@ class OllamaClient:
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         return vectors / np.maximum(norms, 1e-12)
 
+    @staticmethod
+    def _document_fingerprint(documents: list[dict]) -> str:
+        content = json.dumps(
+            [[item.get("id"), item.get("text", "")] for item in documents],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def _cache_matches(cls, cached, documents: list[dict], model: str) -> bool:
+        return (
+            cached["ids"].tolist() == [item["id"] for item in documents]
+            and "model" in cached.files
+            and cached["model"].item() == model
+            and "fingerprint" in cached.files
+            and cached["fingerprint"].item() == cls._document_fingerprint(documents)
+        )
+
     def semantic_documents(
         self, query: str, limit: int = 3, deck_id: str = "jane_austen"
     ) -> list[dict]:
@@ -91,15 +111,10 @@ class OllamaClient:
             cache_dir = Path(__file__).resolve().parents[2] / "data" / ".cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_path = cache_dir / "knowledge_vectors.npz"
-        ids = [item["id"] for item in documents]
         try:
             if cache_path.exists():
                 cached = np.load(cache_path)
-                if (
-                    cached["ids"].tolist() == ids
-                    and "model" in cached.files
-                    and cached["model"].item() == self.settings.ollama_embed_model
-                ):
+                if self._cache_matches(cached, documents, self.settings.ollama_embed_model):
                     vectors = cached["vectors"]
                 else:
                     vectors = self._build_index(documents, cache_path)
@@ -203,6 +218,7 @@ class OllamaClient:
             ids=np.asarray([item["id"] for item in documents]),
             vectors=vectors,
             model=np.asarray(self.settings.ollama_embed_model),
+            fingerprint=np.asarray(self._document_fingerprint(documents)),
         )
         return vectors
 
@@ -425,6 +441,30 @@ def interpret_with_ollama(payload: dict) -> tuple[str, str, list[str]]:
         )
         + "Подготовь готовую трактовку в заданном стиле. Не выводи служебные пояснения."
     )
+    if payload.get("personalization_enabled") and payload.get("personalization_history"):
+        personalization_lines: list[str] = []
+        for entry in payload["personalization_history"][:5]:
+            card_labels = [
+                f"{by_id[item['card_id']]['name_ru']}"
+                f" ({'перевёрнутая' if item.get('orientation') == 'reversed' else 'прямая'})"
+                for item in entry.get("cards", [])
+                if item.get("card_id") in by_id
+            ]
+            rating = {
+                "matched": "совпало по самооценке",
+                "partially": "частично совпало по самооценке",
+                "not_matched": "не совпало по самооценке",
+                "not_provided": "оценки нет",
+            }.get(entry.get("feedback", "not_provided"), "оценки нет")
+            personalization_lines.append(
+                f"{entry.get('date', '')}: {entry.get('spread', 'расклад')}; "
+                f"карты: {', '.join(card_labels)}; обратная связь: {rating}."
+            )
+        user_prompt += (
+            "\n\nДобровольно включённая краткая история пользователя. Это не доказательство "
+            "и не основание менять значения карт; используй только для настройки тона и "
+            "практической конкретики:\n" + "\n".join(personalization_lines)
+        )
 
     def validate_draft(text: str) -> list[str]:
         flags = validate_interpretation(

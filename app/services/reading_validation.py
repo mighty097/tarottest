@@ -150,6 +150,10 @@ COUNT_WORDS = {
     "восемь": 8,
     "девять": 9,
     "десять": 10,
+    "одиннадцать": 11,
+    "двенадцать": 12,
+    "тринадцать": 13,
+    "четырнадцать": 14,
 }
 
 
@@ -265,8 +269,126 @@ def validate_reading_claims(text: str, selected_cards: list[dict]) -> list[str]:
     return list(dict.fromkeys(flags))
 
 
+MAJOR_COUNT_PATTERN = re.compile(
+    r"(?P<count>одиннадцать|двенадцать|тринадцать|четырнадцать|один|одна|одно|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|\d+)"
+    r"\s+(?:старш(?:их|ие)\s+аркан\w*|аркан\w*\s+старш\w*)",
+    re.IGNORECASE,
+)
+COURT_COUNT_PATTERN = re.compile(
+    r"(?P<count>одиннадцать|двенадцать|тринадцать|четырнадцать|один|одна|одно|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|\d+)"
+    r"\s+придворн\w*\s+карт\w*",
+    re.IGNORECASE,
+)
+MAJOR_PREVALENCE_PATTERN = re.compile(
+    r"(?:преоблада\w*|доминиру\w*|много)\s+старш\w*\s+аркан\w*", re.I
+)
+COURT_PREVALENCE_PATTERN = re.compile(
+    r"(?:преоблада\w*|доминиру\w*|много)\s+придворн\w*\s+карт\w*", re.I
+)
+SUIT_COUNT_PATTERN = re.compile(
+    r"(?P<count>одиннадцать|двенадцать|тринадцать|четырнадцать|один|одна|одно|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|\d+)"
+    r"\s+(?:карт\w*\s+(?:масти\s+)?)?(?P<suit>подсвечник\w*|чайных\s+чаш\w*|чаш\w*|пер\w*|монет\w*)",
+    re.IGNORECASE,
+)
+SUIT_PREVALENCE_PATTERN = re.compile(
+    r"(?:преоблада\w*|доминиру\w*|большинств\w*|акцент\s+на)"
+    r"[^.!?]{0,45}(?P<suit>подсвечник\w*|чайных\s+чаш\w*|чаш\w*|пер\w*|монет\w*)",
+    re.IGNORECASE,
+)
+SUIT_ALIASES = {
+    "candles": ("подсвечник",),
+    "teacups": ("чайных чаш", "чаш"),
+    "quills": ("пер",),
+    "coins": ("монет",),
+}
+
+
+def _parse_count(value: str) -> int | None:
+    normalized = value.casefold()
+    return int(normalized) if normalized.isdigit() else COUNT_WORDS.get(normalized)
+
+
+def _resolve_suit(suit_text: str) -> str | None:
+    normalized = suit_text.casefold()
+    return next(
+        (
+            key
+            for key, aliases in SUIT_ALIASES.items()
+            if any(normalized.startswith(alias) for alias in aliases)
+        ),
+        None,
+    )
+
+
+def validate_distribution_claims(text: str, selected_cards: list[dict]) -> list[str]:
+    """Validate explicit Major Arcana and court-card counts against the draw."""
+    majors = sum(card.get("arcana") == "major" for card in selected_cards)
+    courts = sum(
+        card.get("arcana") == "minor"
+        and card.get("number") is None
+        and card.get("rank") is not None
+        for card in selected_cards
+    )
+    suit_counts = Counter(
+        card.get("suit")
+        for card in selected_cards
+        if card.get("arcana") == "minor" and card.get("suit")
+    )
+    total = len(selected_cards)
+    flags: list[str] = []
+    for pattern, actual, label in (
+        (MAJOR_COUNT_PATTERN, majors, "Старших арканов"),
+        (COURT_COUNT_PATTERN, courts, "придворных карт"),
+    ):
+        for match in pattern.finditer(text):
+            claimed = _parse_count(match.group("count"))
+            if claimed is not None and claimed != actual:
+                flags.append(
+                    f"Неверное распределение: заявлено {claimed} {label.lower()}, "
+                    f"фактически {actual} из {total}."
+                )
+    if MAJOR_PREVALENCE_PATTERN.search(text) and majors < 3:
+        flags.append(
+            f"Нельзя говорить о преобладании Старших арканов: выпало {majors} из {total}; "
+            "правило требует не менее трёх и доли от 40%."
+        )
+    if MAJOR_PREVALENCE_PATTERN.search(text) and total and majors / total < 0.4 and majors >= 3:
+        flags.append(
+            f"Нельзя говорить о преобладании Старших арканов: их доля {majors}/{total} ниже 40%."
+        )
+    if COURT_PREVALENCE_PATTERN.search(text) and courts < 3:
+        flags.append(
+            f"Нельзя говорить о преобладании придворных карт: выпало {courts}; "
+            "правило требует не менее трёх."
+        )
+    for match in SUIT_COUNT_PATTERN.finditer(text):
+        claimed = _parse_count(match.group("count"))
+        suit = _resolve_suit(match.group("suit"))
+        if claimed is not None and suit is not None and claimed != suit_counts.get(suit, 0):
+            flags.append(
+                f"Неверное распределение масти: заявлено {claimed} карт масти {suit}, "
+                f"фактически {suit_counts.get(suit, 0)}."
+            )
+    for match in SUIT_PREVALENCE_PATTERN.finditer(text):
+        suit = _resolve_suit(match.group("suit"))
+        actual = suit_counts.get(suit, 0) if suit else 0
+        minor_count = sum(card.get("arcana") == "minor" for card in selected_cards)
+        spec = load_data(DATA_DIR)["spec"]["suit_focus"]
+        if suit and (
+            actual < spec["min_count"]
+            or not minor_count
+            or actual / minor_count < spec["min_share"]
+        ):
+            flags.append(
+                f"Нельзя говорить о преобладании масти {suit}: "
+                f"{actual} из {minor_count} младших карт; "
+                f"правило требует не менее {spec['min_count']} карт и доли {spec['min_share']:.0%}."
+            )
+    return list(dict.fromkeys(flags))
+
+
 def validate_position_alignment(positions: list[dict], facts: dict) -> list[str]:
-    """Surface the model's compact position-fit hint for human review."""
+    """Check role-specific semantic signals; model's self-reported fit is not proof."""
     fact_by_id = {item["position_id"]: item for item in facts["positions"]}
     flags: list[str] = []
 
@@ -275,7 +397,224 @@ def validate_position_alignment(positions: list[dict], facts: dict) -> list[str]
         fact = fact_by_id[position_id]
         title = fact["position_title"]
         fit = answer["position_fit"]
-        if fit in {"tension", "unclear"}:
+        prose = answer.get("interpretation", "").casefold()
+        focus = f"{title} {fact.get('position_focus', '')}".casefold()
+        role_evidence_found = False
+        role_issue_added = False
+
+        yes_no_position = bool(
+            re.search(r"да\s*/\s*нет|да или нет|итоговый перевес|тон ответа определяется", focus)
+        )
+        if yes_no_position:
+            role_evidence_found = True
+            signal = fact.get("yes_no") or "maybe"
+            # The dataset stores one card-level yes/no value, not separate
+            # upright/reversed values. Do not treat it as a firm polarity reversed.
+            if fact.get("orientation") == "reversed":
+                signal = "maybe"
+            decision_text = prose[:240]
+            says_yes = bool(
+                re.search(
+                    r"скорее\s+да|вероятн\w*\s+да|вероятнее\s+да|"
+                    r"(?:ответ|итог)\s*[:—-]?\s*да\b|(?:^|[.!?]\s*)да\b|"
+                    r"положительн\w+\s+(?:ответ|перевес)|говорит\s+в\s+пользу\s+да",
+                    decision_text,
+                )
+            )
+            says_no = bool(
+                re.search(
+                    r"скорее\s+нет|вероятн\w*\s+нет|вероятнее\s+нет|"
+                    r"(?:ответ|итог)\s*[:—-]?\s*нет\b|(?:^|[.!?]\s*)нет\b|"
+                    r"отрицательн\w+\s+(?:ответ|перевес)|говорит\s+не\s+в\s+пользу",
+                    decision_text,
+                )
+            )
+            says_conditional = bool(
+                re.search(
+                    r"зависит\s+от|пока\s+(?:неясно|неопределённо|неопределенно|рано\s+говорить)|"
+                    r"нет\s+однозначного\s+ответа|не\s+да[её]т\s+однозначного\s+ответа|"
+                    r"однозначно\s+(?:сказать|ответить)\s+нельзя|условн\w+\s+ответ|"
+                    r"требует\s+уточнения|решение\s+зависит",
+                    decision_text,
+                )
+            )
+            qualified_polarity = bool(
+                re.search(
+                    r"(?:скорее|вероятн\w*|вероятнее)\s+да|да\s*,?\s*(?:если|при\s+условии)|"
+                    r"(?:если|при\s+условии).{0,35}\bда\b",
+                    decision_text,
+                )
+                if says_yes
+                else re.search(
+                    r"(?:скорее|вероятн\w*|вероятнее)\s+нет|нет\s*,?\s*(?:если|при\s+условии)|"
+                    r"(?:если|при\s+условии).{0,35}\bнет\b",
+                    decision_text,
+                )
+                if says_no
+                else False
+            )
+            if not (says_yes or says_no or says_conditional):
+                flags.append(
+                    f"Позиция «{title}»: не дан ответ «да/нет» или условный вывод; "
+                    "начните с «скорее да», «скорее нет», «зависит от условий» или «пока неясно»."
+                )
+                role_issue_added = True
+                role_evidence_found = False
+            elif signal in {"likely_yes", "yes"} and says_no:
+                flags.append(
+                    f"Позиция «{title}»: ответ противоречит сигналу yes_no карты ({signal})."
+                )
+                role_issue_added = True
+                role_evidence_found = False
+            elif signal in {"likely_no", "no"} and says_yes:
+                flags.append(
+                    f"Позиция «{title}»: ответ противоречит сигналу yes_no карты ({signal})."
+                )
+                role_issue_added = True
+                role_evidence_found = False
+            elif signal == "maybe" and (says_yes or says_no) and not qualified_polarity:
+                flags.append(
+                    f"Позиция «{title}»: карта даёт нейтральный сигнал, "
+                    "но ответ категоричен; нужен условный или явно вероятностный вывод."
+                )
+                role_issue_added = True
+                role_evidence_found = False
+
+        crossing_position = bool(
+            re.search(r"пересеч|что вызывает или усложняет|помощь или помеха", focus)
+        )
+        obstacle_position = (
+            bool(
+                re.search(r"препятств|что мешает|помех|что вас разделяет", title.casefold())
+                or re.search(r"препятств|что мешает|помех|разделяет|усложняет", focus)
+            )
+            and not crossing_position
+        )
+        help_position = (
+            bool(
+                re.search(r"что помогает|помощ|ресурс|поддержк", title.casefold())
+                or re.search(r"что помогает|помощ|поддержк", focus)
+            )
+            and not crossing_position
+        )
+        goal_position = bool(re.search(r"цель|к чему стрем|желаем\w* результат|чего хотите", focus))
+        negative_terms = (
+            r"меша|препятств|огранич|риск|конфликт|потер|задерж|страх|давлен|нехват|сопротив|"
+            r"поверхност|завышенн|неудовлетвор|разочар|сомнительн|неоправдан|несоответ|"
+            r"зависим|недостат|неясн|иллюз|обман|перегруз|тревог|уязвим|напряж|"
+            r"разноглас|расхожд|закрытост|недовер|дистанц|тупик|нереш|неравн|противореч|"
+            r"непризнан|халат|нечест|вражд|искаж|самодовольств|жадност"
+        )
+        supportive_terms = (
+            r"помога|поддерж|ресурс|опор|возможност|содейств|сильн\w* сторон|способност"
+        )
+        goal_terms = (
+            r"цель|направлен|ориентир|стрем|желаем|результат|намерен|приоритет|"
+            r"баланс|выбор|гибк|сохранить|развивать"
+        )
+        obstacle_absent = bool(
+            re.search(
+                r"не\s+(?:видно|просматривается|обнаруживается)\s+(?:явн\w+\s+)?(?:препятств|помех)|"
+                r"нет\s+(?:серьёзн\w+|серьезн\w+|значим\w+|явн\w+)?\s*(?:препятств|помех)|"
+                r"не\s+(?:видно|просматривается)\s+(?:явн\w+\s+)?(?:конфликт|разноглас|расхожд)|"
+                r"(?:явн\w+|значим\w+|серьёзн\w+|серьезн\w+).{0,25}"
+                r"(?:конфликт|разноглас|расхожд)\w*\s+нет|"
+                r"не\s+является\s+препятствием|не\s+мешает|существенных\s+препятствий\s+нет",
+                prose,
+            )
+        )
+        if obstacle_position and not re.search(negative_terms, prose):
+            if not obstacle_absent:
+                flags.append(
+                    f"Позиция «{title}»: не названо конкретное препятствие "
+                    "или явно указано его отсутствие."
+                )
+                role_issue_added = True
+            else:
+                role_evidence_found = True
+        elif obstacle_position:
+            role_evidence_found = True
+        if help_position and not re.search(supportive_terms, prose):
+            flags.append(f"Позиция «{title}»: не назван конкретный ресурс или источник помощи.")
+            role_issue_added = True
+        elif help_position:
+            role_evidence_found = True
+        if crossing_position:
+            if re.search(negative_terms, prose) or re.search(supportive_terms, prose):
+                role_evidence_found = True
+            else:
+                flags.append(
+                    f"Позиция «{title}»: не объяснено, как карта помогает или усложняет ситуацию."
+                )
+                role_issue_added = True
+        if goal_position and not re.search(goal_terms, prose):
+            flags.append(
+                f"Позиция «{title}»: интерпретация не раскрывает цель или направление позиции."
+            )
+            role_issue_added = True
+        elif goal_position:
+            role_evidence_found = True
+
+        advice_position = bool(
+            re.search(r"совет|что делать|следующий шаг|каким подходом пользоваться", focus)
+        )
+        if advice_position:
+            advice_terms = (
+                r"стоит|нужно|попроб|сдела|возьм|пересмотр|собер|проверь|отлож|сохраня|"
+                r"действ|не тороп|проясн|обрат|обсуд|выбер|удел|позаботь|сосредоточ|"
+                r"обдум|попрос|начн|продолж|откаж|останов|сниз|огранич|разбер|планир|"
+                r"необходимо|рекоменду|предлага|можно|пауза|держать"
+            )
+            role_evidence_found = bool(re.search(advice_terms, prose)) or role_evidence_found
+
+        # These common spread roles are checked by whether the prose actually
+        # addresses the temporal/relational frame, not by the model's fit label.
+        contextual_roles = (
+            (
+                r"прошл|что привело|причин|корн|основани|недавнее прошлое",
+                r"прошл|предшеств|предыдущ|раньше|опыт|привел|причин|корн|исток|оставил",
+            ),
+            (
+                r"настоящ|сейчас|текущ|состояние отношений",
+                r"настоящ|сейчас|текущ|в данный момент|сегодня|чувству|сталкивает|пережива|находит",
+            ),
+            (
+                r"будущ|перспектив|итог|результат|куда движ|вероятный исход",
+                r"будущ|ближайш|перспектив|куда движ|итог|результат|вероятн|вскоре|ожида|"
+                r"может возник|может появ|предстоит|возможн",
+            ),
+            (
+                r"вы / ваш подход|ваша роль|ваше отношение|ваша позиция",
+                r"ваш подход|ваша роль|ваше отношение|ваша позиция|ваши действия|ваше поведение",
+            ),
+            (
+                r"окружение|люди и обстоятельства|обстоятельства вокруг",
+                r"окружение|люди|обстоятельств|вокруг|коллег|близк|со стороны|подталкива|влияет",
+            ),
+            (
+                r"надежды и страхи",
+                r"надежд|страх|опасен|тревог|ожидан|брем|боитесь|мечт|ответственност",
+            ),
+            (
+                r"пересеч|что вызывает или усложняет",
+                r"усложня|помога|препятств|напряж|вызыва|влияет|помех|сдержива|риск",
+            ),
+            (
+                r"основа|основани|подсозн|корни|скрытые влияния",
+                r"в основе|основан|подсозн|скрыт|фундамент|базов|корн|исток",
+            ),
+        )
+        for role_pattern, evidence_pattern in contextual_roles:
+            if re.search(role_pattern, focus) and re.search(evidence_pattern, prose):
+                role_evidence_found = True
+                break
+
+        # A month is a time slot, not a semantic role requiring a separate
+        # lexical marker in every interpretation.
+        if re.search(r"\bмесяц\s+\d+\b", title.casefold()):
+            role_evidence_found = True
+
+        if fit in {"tension", "unclear"} and not role_evidence_found and not role_issue_added:
             label = "смысловое напряжение" if fit == "tension" else "неопределённость"
             flags.append(f"Позиция «{title}»: модель отметила {label}; требуется ручная проверка.")
 

@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 
 from app.core.config import get_settings
-from app.db import AuditLog, Draw, Interpretation, Job, SessionLocal, TarotRequest, User
+from app.db import AuditLog, Draw, Feedback, Interpretation, Job, SessionLocal, TarotRequest, User
 
 
 def cleanup_expired_records() -> int:
@@ -15,6 +15,9 @@ def cleanup_expired_records() -> int:
         expired = db.scalars(select(TarotRequest).where(TarotRequest.created_at < cutoff)).all()
         request_ids = {item.id for item in expired}
         if request_ids:
+            db.query(Feedback).filter(Feedback.request_id.in_(request_ids)).delete(
+                synchronize_session=False
+            )
             db.query(AuditLog).filter(AuditLog.request_id.in_(request_ids)).delete(
                 synchronize_session=False
             )

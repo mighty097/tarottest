@@ -18,6 +18,8 @@ COPY alembic ./alembic
 COPY alembic.ini ./alembic.ini
 COPY scripts ./scripts
 COPY --from=miniapp-build /build/miniapp/dist ./miniapp/dist
-RUN mkdir -p /app/var
+RUN groupadd --system app && useradd --system --gid app --home-dir /app --no-create-home app \
+    && mkdir -p /app/var && chown app:app /app/var
+USER app
 EXPOSE 8000
 CMD ["sh", "-c", "uv run --no-sync alembic upgrade head && uv run --no-sync uvicorn app.main:app --host 0.0.0.0 --port 8000"]

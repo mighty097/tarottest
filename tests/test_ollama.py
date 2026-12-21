@@ -1,5 +1,7 @@
 import json
 
+import numpy as np
+
 from app.services.catalog import catalog
 from app.services.ollama import OllamaClient, interpret_with_ollama, propose_spread_with_ollama
 
@@ -41,6 +43,23 @@ def test_ollama_json_chat_disables_thinking_and_records_runtime_metrics(monkeypa
     assert client.call_metrics[0]["thinking_chars"] == 0
     assert client.call_metrics[0]["prompt_eval_count"] == 20
     assert client.call_metrics[0]["eval_count"] == 8
+
+
+def test_embedding_cache_is_invalidated_when_document_text_changes_but_id_does_not(tmp_path):
+    documents = [{"id": "card_01", "title": "Карта", "text": "Старое описание"}]
+    cache_path = tmp_path / "vectors.npz"
+    np.savez_compressed(
+        cache_path,
+        ids=np.asarray(["card_01"]),
+        vectors=np.asarray([[1.0]], dtype=np.float32),
+        model=np.asarray("test-embedding-model"),
+        fingerprint=np.asarray(OllamaClient._document_fingerprint(documents)),
+    )
+
+    with np.load(cache_path) as cached:
+        assert OllamaClient._cache_matches(cached, documents, "test-embedding-model")
+        changed = [{"id": "card_01", "title": "Карта", "text": "Новое описание"}]
+        assert not OllamaClient._cache_matches(cached, changed, "test-embedding-model")
 
 
 def test_ollama_proposal_validates_and_uses_dataset_spread(monkeypatch):
