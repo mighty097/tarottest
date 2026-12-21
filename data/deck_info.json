@@ -1,0 +1,23 @@
+{
+  "deck": "Tarot of Jane Austen (Таро Джейн Остин)",
+  "cards": 78,
+  "major": 22,
+  "minor": 56,
+  "spreads": 25,
+  "rules": 10,
+  "documents": 113,
+  "verified_scenes": {
+    "major": 22,
+    "court": 16,
+    "pips": 7,
+    "pips_total": 40
+  },
+  "sources": {
+    "tarotman": "https://tarotman.ru/kolodyi/taro-dzheyn-ostin.html",
+    "tarotmuse": "https://www.tarotmuse.com/articlejane.html",
+    "llewellyn": "https://llewellyn.com/encyclopedia/article/24387",
+    "tarotforum": "https://www.thetarotforum.com/gallery/image/569-jane-austen-tarot/",
+    "aeclectic": "https://aeclectic.net/tarot/cards/jane-austen/",
+    "tabi": "https://tabi.org.uk/2026/03/deck-review-jane-austen-tarot/"
+  }
+}

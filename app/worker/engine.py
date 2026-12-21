@@ -1,0 +1,98 @@
+from app.services.catalog import catalog
+from app.services.validation import SpreadProposal, validate_interpretation
+
+CRISIS_TERMS = (
+    "самоповреж",
+    "покончить с собой",
+    "суицид",
+    "не хочу жить",
+    "убить себя",
+    "kill myself",
+    "suicide",
+    "self-harm",
+    "hurt myself",
+    "end my life",
+)
+
+
+def is_crisis(text: str) -> bool:
+    lowered = text.casefold()
+    return any(term in lowered for term in CRISIS_TERMS)
+
+
+def propose_spread(
+    question: str,
+    topic: str | None,
+    mock: bool = True,
+    runtime: dict | None = None,
+    deck_id: str = "jane_austen",
+) -> tuple[dict, list[str]]:
+    if not mock:
+        from app.services.ollama import propose_spread_with_ollama
+
+        return propose_spread_with_ollama(question, topic, runtime, deck_id)
+    _, spreads, _ = catalog(deck_id)
+    max_positions = (runtime or {}).get("max_spread_positions", 10)
+    usable = [s for s in spreads if s.get("positions") and len(s["positions"]) <= max_positions]
+    selected = next(
+        (s for s in usable if topic and topic.casefold() in s.get("category", "").casefold()),
+        None,
+    )
+    selected = selected or next((s for s in usable if s["id"] == "three_ppf"), usable[0])
+    positions = [
+        {
+            "n": position["n"],
+            "title": position["title"],
+            "meaning": position.get("meaning", position.get("ask", ""))
+            or "Рассмотрите эту сторону вопроса.",
+        }
+        for position in selected["positions"][:10]
+    ]
+    proposal = SpreadProposal.model_validate(
+        {
+            "mode": "use_existing",
+            "spread_id": selected["id"],
+            "name": selected["name_ru"],
+            "positions": positions,
+        }
+    )
+    return proposal.model_dump(), [
+        "MOCK: схема подобрана резервно; требуется подтверждение таролога"
+    ]
+
+
+def interpret(payload: dict, mock: bool = True) -> tuple[str, str, list[str]]:
+    deck_id = payload.get("deck", "jane_austen")
+    cards, _, _ = catalog(deck_id)
+    by_id = {card["id"]: card for card in cards}
+    draw_items = payload["draws"]
+    names = [by_id[item["card_id"]]["name_ru"] for item in draw_items if item["card_id"] in by_id]
+    if not mock:
+        from app.services.ollama import interpret_with_ollama
+
+        return interpret_with_ollama(payload)
+    if mock:
+        sections = []
+        for item in draw_items:
+            card = by_id.get(item["card_id"])
+            if not card:
+                continue
+            meaning = (
+                card.get("meaning_reversed")
+                if item.get("reversed")
+                else card.get("meaning_upright")
+            )
+            meaning = meaning or "Карта предлагает внимательно рассмотреть эту тему."
+            sections.append(f"{item['position_title']} — {card['name_ru']}: {meaning}")
+        greeting = payload.get("first_name") or "Здравствуйте"
+        text = f"{greeting}, ваш вопрос: «{payload['question']}».\n\n" + "\n\n".join(sections)
+        text += (
+            "\n\nПопробуйте выбрать один небольшой шаг, который зависит от вас, "
+            "и проверить его на практике.\n\n"
+            + (
+                payload.get("runtime_settings", {}).get("signature")
+                or "Расклад — повод для размышления, а не прогноз"
+            )
+        )
+        return text, "mock", validate_interpretation(text, names, 10000)
+    raise NotImplementedError("Ollama worker is introduced in stage 5")

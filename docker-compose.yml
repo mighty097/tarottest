@@ -1,0 +1,48 @@
+services:
+  backend:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: sqlite:////app/var/tarot.sqlite3
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - tarot_data:/app/var
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  bot:
+    build: .
+    command: ["uv", "run", "--no-sync", "python", "-m", "bot.main"]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: sqlite:////app/var/tarot.sqlite3
+    volumes:
+      - tarot_data:/app/var
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  worker:
+    build: .
+    profiles: ["local"]
+    command: ["uv", "run", "--no-sync", "python", "-m", "app.worker.runner"]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      BACKEND_URL: http://backend:8000
+      OLLAMA_HOST: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  tarot_data:

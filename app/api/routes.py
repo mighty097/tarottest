@@ -1,0 +1,816 @@
+import ipaddress
+import logging
+from datetime import UTC, datetime, timedelta
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.api.deps import current_user, get_db, require_admin
+from app.core.config import get_settings
+from app.core.security import validate_init_data, worker_auth
+from app.core.states import RequestStatus, transition
+from app.db import AuditLog, Draw, Interpretation, Job, Setting, TarotRequest, User
+from app.services.catalog import available_decks, catalog
+from app.services.lab_run_log import append_lab_run
+from app.services.queue import claim, enqueue
+from app.services.validation import SpreadPosition
+from app.worker.engine import is_crisis
+from bot.telegram import notify_admin_failure, notify_new_request, send_client_message
+
+router = APIRouter()
+log = logging.getLogger(__name__)
+
+
+def _is_local_lab_request(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def lab_user(
+    request: Request,
+    x_telegram_init_data: str | None = Header(default=None),
+) -> dict:
+    """Allow Telegram admins, or an explicitly enabled loopback-only local lab."""
+    settings = get_settings()
+    if x_telegram_init_data:
+        if not settings.bot_token:
+            raise HTTPException(401, "Telegram authorization is not configured")
+        try:
+            user = validate_init_data(
+                x_telegram_init_data, settings.bot_token, settings.init_data_max_age_seconds
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(401, str(exc)) from exc
+        require_admin(user)
+        return user
+    if settings.lab_local_test_mode and _is_local_lab_request(request):
+        return {"user": {"id": -1, "first_name": "Local lab"}}
+    raise HTTPException(401, "Telegram authorization required")
+
+
+def audit(
+    db: Session, action: str, request_id: int | None = None, actor_id: int | None = None
+) -> None:
+    db.add(AuditLog(request_id=request_id, actor_id=actor_id, action=action))
+
+
+class NewRequest(BaseModel):
+    question: str = Field(default="", max_length=500)
+    topic: Literal["отношения", "работа", "деньги", "самопознание", "другое"] | None = None
+    spread_id: str | None = None
+    deck: str | None = None
+
+
+class DrawInput(BaseModel):
+    position_n: int = Field(ge=1, le=10)
+    card_id: str
+    reversed: bool = False
+
+
+class LabReadingInput(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    deck: str = Field(default="jane_austen", min_length=1, max_length=64)
+    draws: list[DrawInput] = Field(min_length=1, max_length=10)
+    spread_id: str = Field(default="what_will_happen_5", min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def sequential_unique_cards_for_selected_spread(self):
+        if self.spread_id == "what_will_happen_day_6":
+            expected = 6
+        elif self.spread_id == "what_will_happen_5":
+            expected = 5
+        else:
+            try:
+                _, spreads, _ = catalog(self.deck)
+            except (ValueError, FileNotFoundError) as exc:
+                raise ValueError("Колода не найдена") from exc
+            spread = next((item for item in spreads if item["id"] == self.spread_id), None)
+            if spread is None:
+                raise ValueError("Неизвестная схема расклада")
+            expected = len(spread.get("positions", []))
+            if not 1 <= expected <= 10:
+                raise ValueError("Лаборатория поддерживает схемы от 1 до 10 карт")
+        expected_positions = list(range(1, expected + 1))
+        actual_positions = [item.position_n for item in self.draws]
+        if len(self.draws) != expected or actual_positions != expected_positions:
+            raise ValueError(f"Для выбранного расклада нужны позиции 1–{expected} по порядку")
+        if len({item.card_id for item in self.draws}) != expected:
+            raise ValueError("В тестовом раскладе карты не должны повторяться")
+        return self
+
+
+class CompleteJob(BaseModel):
+    result: dict = Field(default_factory=dict)
+    error: str | None = None
+
+
+class SpreadEdit(BaseModel):
+    id: str | None = None
+    spread_id: str | None = None
+    mode: str | None = None
+    name_ru: str | None = None
+    name: str | None = None
+    positions: list[SpreadPosition] = Field(min_length=1, max_length=10)
+
+    @model_validator(mode="after")
+    def positions_are_sequential(self):
+        if [item.n for item in self.positions] != list(range(1, len(self.positions) + 1)):
+            raise ValueError("Номера позиций должны идти подряд с единицы")
+        return self
+
+
+class DraftUpdate(BaseModel):
+    text: str = Field(min_length=1, max_length=10000)
+
+
+class RegenerateInput(BaseModel):
+    hint: str = Field(default="", max_length=1000)
+
+
+class RuntimeSettings(BaseModel):
+    auto_send: bool = False
+    ollama_chat_model: str = Field(default="qwen3.5:9b", min_length=1, max_length=100)
+    temperature: float = Field(default=0.7, ge=0, le=2)
+    max_interpretation_chars: int = Field(default=2500, ge=300, le=10000)
+    max_interpretation_tokens: int = Field(default=1600, ge=128, le=8192)
+    max_spread_positions: int = Field(default=10, ge=1, le=10)
+    enable_reversals: bool = False
+    signature: str = Field(default="Расклад — повод для размышления, а не прогноз", max_length=200)
+    default_deck: str = Field(default="jane_austen", min_length=1, max_length=64)
+
+
+@router.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@router.get("/decks")
+def get_decks(user: dict = Depends(lab_user), db: Session = Depends(get_db)):
+    stored = db.get(Setting, "runtime")
+    default_deck = (
+        stored.value.get("default_deck", get_settings().default_deck)
+        if stored
+        else get_settings().default_deck
+    )
+    return {"items": available_decks(), "default_deck": default_deck}
+
+
+@router.get("/catalog")
+def get_catalog(deck: str = "jane_austen", user: dict = Depends(lab_user)):
+    try:
+        cards, spreads, _ = catalog(deck)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(404, "Колода не найдена") from exc
+    return {"deck": deck, "cards": cards, "spreads": spreads}
+
+
+@router.post("/requests")
+async def create_request(
+    body: NewRequest, user: dict = Depends(current_user), db: Session = Depends(get_db)
+):
+    settings = get_settings()
+    tg = user["user"]
+    valid_invite = bool(settings.invite_code and user.get("start_param") == settings.invite_code)
+    if (
+        settings.invite_only
+        and tg["id"] not in settings.whitelist
+        and tg["id"] not in settings.admins
+        and not valid_invite
+    ):
+        raise HTTPException(403, "Доступ по приглашению")
+    stored_settings = db.get(Setting, "runtime")
+    deck_id = body.deck or (
+        stored_settings.value.get("default_deck", settings.default_deck)
+        if stored_settings
+        else settings.default_deck
+    )
+    if not body.question.strip() and not body.spread_id:
+        raise HTTPException(422, "Укажите вопрос или готовый расклад")
+    try:
+        _, deck_spreads, _ = catalog(deck_id)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(422, "Неизвестная колода") from exc
+    if body.spread_id and body.spread_id not in {s["id"] for s in deck_spreads}:
+        raise HTTPException(422, "Неизвестный расклад")
+    since = datetime.now(UTC) - timedelta(days=1)
+    existing = db.scalar(select(User).where(User.telegram_id == tg["id"]))
+    if not existing:
+        existing = User(
+            telegram_id=tg["id"], first_name=tg.get("first_name", ""), username=tg.get("username")
+        )
+        db.add(existing)
+        db.flush()
+    count = (
+        db.scalar(
+            select(func.count(TarotRequest.id)).where(
+                TarotRequest.user_id == existing.id, TarotRequest.created_at >= since
+            )
+        )
+        or 0
+    )
+    if count >= settings.daily_request_limit:
+        raise HTTPException(429, "Достигнут дневной лимит заявок")
+    duplicate_query = select(TarotRequest).where(
+        TarotRequest.user_id == existing.id,
+        TarotRequest.question == body.question.strip(),
+        TarotRequest.deck == deck_id,
+        TarotRequest.topic == body.topic,
+        TarotRequest.mode == ("existing" if body.spread_id else "custom"),
+        TarotRequest.created_at >= datetime.now(UTC) - timedelta(seconds=90),
+    )
+    if body.spread_id:
+        duplicate_query = duplicate_query.where(
+            TarotRequest.spread_json["id"].as_string() == body.spread_id
+        )
+    duplicate = db.scalar(duplicate_query.order_by(TarotRequest.id.desc()))
+    if duplicate:
+        return {"id": duplicate.id, "status": duplicate.status, "duplicate": True}
+    crisis = is_crisis(body.question)
+    request = TarotRequest(
+        user_id=existing.id,
+        question=body.question.strip(),
+        topic=body.topic,
+        deck=deck_id,
+        mode="existing" if body.spread_id else "custom",
+        crisis_flag=crisis,
+    )
+    db.add(request)
+    db.flush()
+    audit(db, "request_created", request.id, tg["id"])
+    if crisis:
+        request.status = transition(request.status, RequestStatus.REJECTED).value
+        request.failure_reason = "Требует внимания администратора: кризисная формулировка"
+    elif body.spread_id:
+        spread = next(s for s in catalog(deck_id)[1] if s["id"] == body.spread_id)
+        request.spread_json = spread
+        request.status = transition(request.status, RequestStatus.SPREAD_READY).value
+    else:
+        request.status = transition(request.status, RequestStatus.SPREAD_PENDING).value
+        enqueue(
+            db,
+            "propose_spread",
+            {
+                "request_id": request.id,
+                "question": request.question,
+                "topic": request.topic,
+                "deck": request.deck,
+            },
+        )
+    request_id = request.id
+    status = request.status
+    db.commit()
+    spread_title = (
+        next((item["name_ru"] for item in deck_spreads if item["id"] == body.spread_id), "")
+        if body.spread_id
+        else ("Требует внимания администратора" if crisis else "Новая схема")
+    )
+    await notify_new_request(request_id, tg.get("first_name", ""), body.question, spread_title)
+    if not crisis:
+        try:
+            await send_client_message(
+                tg["id"],
+                f"Заявка №{request_id} принята. Статус: {status}. "
+                "Когда таролог подготовит трактовку, она придёт сюда.",
+            )
+        except Exception:
+            log.exception("Could not send request confirmation for %s", request_id)
+    return {"id": request_id, "status": status, "requires_attention": crisis}
+
+
+@router.get("/requests")
+def my_requests(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    owner = db.scalar(select(User).where(User.telegram_id == user["user"]["id"]))
+    if not owner:
+        return []
+    rows = db.scalars(
+        select(TarotRequest)
+        .where(TarotRequest.user_id == owner.id)
+        .order_by(TarotRequest.id.desc())
+    ).all()
+    return [
+        {
+            "id": r.id,
+            "status": r.status,
+            "question": r.question,
+            "spread_name": (r.spread_json or {}).get("name_ru")
+            or (r.spread_json or {}).get("name", ""),
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+def forget_user_data(telegram_id: int, db: Session) -> None:
+    owner = db.scalar(select(User).where(User.telegram_id == telegram_id))
+    if not owner:
+        return
+    requests = db.scalars(select(TarotRequest).where(TarotRequest.user_id == owner.id)).all()
+    request_ids = [item.id for item in requests]
+    if request_ids:
+        db.query(AuditLog).filter(AuditLog.request_id.in_(request_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(Interpretation).filter(Interpretation.request_id.in_(request_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(Draw).filter(Draw.request_id.in_(request_ids)).delete(synchronize_session=False)
+        jobs = db.scalars(select(Job)).all()
+        for job in jobs:
+            if job.payload.get("request_id") in request_ids:
+                db.delete(job)
+        db.query(TarotRequest).filter(TarotRequest.id.in_(request_ids)).delete(
+            synchronize_session=False
+        )
+    db.query(AuditLog).filter(AuditLog.actor_id == telegram_id).delete(synchronize_session=False)
+    db.delete(owner)
+    db.commit()
+
+
+@router.delete("/me")
+def forget_me(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    forget_user_data(user["user"]["id"], db)
+    return {"deleted": True}
+
+
+@router.get("/admin/requests")
+def admin_requests(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_admin(user)
+    rows = db.scalars(select(TarotRequest).order_by(TarotRequest.id.desc())).all()
+    result = []
+    for request in rows:
+        owner = db.get(User, request.user_id)
+        result.append(
+            {
+                "id": request.id,
+                "status": request.status,
+                "question": request.question,
+                "client_name": owner.first_name if owner else "",
+                "spread": request.spread_json,
+                "failure_reason": request.failure_reason,
+            }
+        )
+    return result
+
+
+@router.put("/admin/requests/{request_id}/spread")
+def approve_spread(
+    request_id: int,
+    spread: SpreadEdit,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request:
+        raise HTTPException(404, "Заявка не найдена")
+    if request.status == RequestStatus.SPREAD_PENDING.value:
+        request.status = transition(request.status, RequestStatus.SPREAD_READY).value
+    elif request.status != RequestStatus.SPREAD_READY.value:
+        raise HTTPException(409, "Схему нельзя утвердить в текущем статусе")
+    request.spread_json = {
+        **(request.spread_json or {}),
+        **spread.model_dump(exclude_none=True),
+        "positions": [item.model_dump() for item in spread.positions],
+    }
+    audit(db, "spread_approved", request.id, user["user"]["id"])
+    db.commit()
+    return {"id": request.id, "status": request.status}
+
+
+@router.put("/admin/requests/{request_id}/cards")
+def save_cards(
+    request_id: int,
+    draws: list[DrawInput],
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request or not request.spread_json:
+        raise HTTPException(404, "Заявка или схема не найдена")
+    if request.status != RequestStatus.SPREAD_READY.value:
+        raise HTTPException(409, "Сначала утвердите схему")
+    expected_positions = len(request.spread_json["positions"])
+    if len(draws) != expected_positions or sorted(d.position_n for d in draws) != list(
+        range(1, expected_positions + 1)
+    ):
+        raise HTTPException(422, "Для каждой позиции нужна ровно одна карта")
+    cards = {c["id"] for c in catalog(request.deck)[0]}
+    ids = [d.card_id for d in draws]
+    if any(card_id not in cards for card_id in ids) or len(ids) != len(set(ids)):
+        raise HTTPException(422, "Неизвестная или повторяющаяся карта")
+    runtime = db.get(Setting, "runtime")
+    reversals_enabled = (
+        runtime.value.get("enable_reversals", False) if runtime else get_settings().enable_reversals
+    )
+    if any(d.reversed for d in draws) and not reversals_enabled:
+        raise HTTPException(422, "Перевёрнутые карты отключены в настройках")
+    db.query(Draw).filter(Draw.request_id == request_id).delete()
+    for item in draws:
+        db.add(
+            Draw(
+                request_id=request_id,
+                position_n=item.position_n,
+                card_id=item.card_id,
+                reversed=item.reversed,
+            )
+        )
+    request.status = transition(request.status, RequestStatus.CARDS_PENDING).value
+    audit(db, "cards_saved", request.id, user["user"]["id"])
+    db.commit()
+    return {"id": request_id, "status": request.status}
+
+
+@router.post("/admin/requests/{request_id}/interpret")
+def start_interpretation(
+    request_id: int, user: dict = Depends(current_user), db: Session = Depends(get_db)
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request:
+        raise HTTPException(404, "Заявка не найдена")
+    request.status = transition(request.status, RequestStatus.INTERPRETING).value
+    draws = db.scalars(
+        select(Draw).where(Draw.request_id == request_id).order_by(Draw.position_n)
+    ).all()
+    if not draws:
+        raise HTTPException(422, "Сначала внесите карты")
+    enqueue(
+        db,
+        "interpret",
+        {
+            "request_id": request_id,
+            "draws": [
+                {"position_n": d.position_n, "card_id": d.card_id, "reversed": d.reversed}
+                for d in draws
+            ],
+        },
+    )
+    audit(db, "interpretation_started", request_id, user["user"]["id"])
+    db.commit()
+    return {"id": request_id, "status": request.status}
+
+
+@router.post("/admin/requests/{request_id}/regenerate")
+def regenerate_interpretation(
+    request_id: int,
+    body: RegenerateInput,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request:
+        raise HTTPException(404, "Заявка не найдена")
+    request.status = transition(request.status, RequestStatus.INTERPRETING).value
+    enqueue(
+        db,
+        "interpret",
+        {"request_id": request_id, "hint": body.hint.strip()},
+    )
+    audit(db, "interpretation_regenerated", request_id, user["user"]["id"])
+    db.commit()
+    return {"id": request_id, "status": request.status}
+
+
+@router.get("/admin/requests/{request_id}/interpretation")
+def get_interpretation(
+    request_id: int, user: dict = Depends(current_user), db: Session = Depends(get_db)
+):
+    require_admin(user)
+    item = db.scalar(
+        select(Interpretation)
+        .where(Interpretation.request_id == request_id)
+        .order_by(Interpretation.version.desc())
+    )
+    if not item:
+        raise HTTPException(404, "Черновик пока не готов")
+    return {"id": item.id, "version": item.version, "text": item.text, "flags": item.flags}
+
+
+@router.put("/admin/requests/{request_id}/draft")
+def update_draft(
+    request_id: int,
+    body: DraftUpdate,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    item = db.scalar(
+        select(Interpretation)
+        .where(Interpretation.request_id == request_id)
+        .order_by(Interpretation.version.desc())
+    )
+    if not item:
+        raise HTTPException(404, "Черновик не найден")
+    runtime = db.get(Setting, "runtime")
+    max_chars = (
+        runtime.value.get("max_interpretation_chars", get_settings().max_interpretation_chars)
+        if runtime
+        else get_settings().max_interpretation_chars
+    )
+    if len(body.text) > max_chars:
+        raise HTTPException(422, f"Черновик превышает лимит {max_chars} символов")
+    item.text = body.text
+    audit(db, "draft_updated", request_id, user["user"]["id"])
+    db.commit()
+    return {"saved": True}
+
+
+@router.post("/admin/requests/{request_id}/send")
+async def send_interpretation(
+    request_id: int,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request or request.status != RequestStatus.DRAFT_READY.value:
+        raise HTTPException(409, "Нет готового черновика")
+    item = db.scalar(
+        select(Interpretation)
+        .where(Interpretation.request_id == request_id)
+        .order_by(Interpretation.version.desc())
+    )
+    owner = db.get(User, request.user_id)
+    if not item or not owner:
+        raise HTTPException(404, "Черновик или клиент не найден")
+    try:
+        await send_client_message(owner.telegram_id, item.text)
+    except Exception as exc:
+        request.failure_reason = (
+            "Не удалось отправить сообщение: пользователь мог заблокировать бота"
+        )
+        audit(db, "delivery_failed", request_id, user["user"]["id"])
+        db.commit()
+        await notify_admin_failure(request_id, request.failure_reason)
+        raise HTTPException(502, "Telegram не принял сообщение") from exc
+    item.status = "sent"
+    request.status = transition(request.status, RequestStatus.SENT).value
+    audit(db, "interpretation_sent", request_id, user["user"]["id"])
+    db.commit()
+    return {"id": request_id, "status": request.status}
+
+
+@router.get("/requests/{request_id}/interpretation")
+def client_interpretation(
+    request_id: int,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    owner = db.scalar(select(User).where(User.telegram_id == user["user"]["id"]))
+    request = db.get(TarotRequest, request_id)
+    if not owner or not request or request.user_id != owner.id:
+        raise HTTPException(404, "Заявка не найдена")
+    if request.status != RequestStatus.SENT.value:
+        raise HTTPException(404, "Трактовка пока не отправлена")
+    item = db.scalar(
+        select(Interpretation)
+        .where(Interpretation.request_id == request_id)
+        .order_by(Interpretation.version.desc())
+    )
+    return {"text": item.text if item else ""}
+
+
+@router.post("/admin/requests/{request_id}/reject")
+def reject_request(
+    request_id: int,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request:
+        raise HTTPException(404, "Заявка не найдена")
+    request.status = transition(request.status, RequestStatus.REJECTED).value
+    audit(db, "request_rejected", request_id, user["user"]["id"])
+    db.commit()
+    return {"id": request_id, "status": request.status}
+
+
+@router.get("/admin/settings")
+def get_admin_settings(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_admin(user)
+    stored = db.get(Setting, "runtime")
+    defaults = RuntimeSettings(
+        auto_send=get_settings().auto_send,
+        ollama_chat_model=get_settings().ollama_chat_model,
+        temperature=get_settings().temperature,
+        max_interpretation_chars=get_settings().max_interpretation_chars,
+        max_interpretation_tokens=get_settings().max_interpretation_tokens,
+        max_spread_positions=get_settings().max_spread_positions,
+        enable_reversals=get_settings().enable_reversals,
+        default_deck=get_settings().default_deck,
+    )
+    return stored.value if stored else defaults.model_dump()
+
+
+@router.put("/admin/settings")
+def update_admin_settings(
+    body: RuntimeSettings,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    stored = db.get(Setting, "runtime")
+    try:
+        catalog(body.default_deck)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(422, "Колода по умолчанию не найдена") from exc
+    if stored:
+        stored.value = body.model_dump()
+    else:
+        db.add(Setting(key="runtime", value=body.model_dump()))
+    audit(db, "settings_updated", actor_id=user["user"]["id"])
+    db.commit()
+    return body.model_dump()
+
+
+@router.get("/lab/available")
+def lab_available(request: Request):
+    settings = get_settings()
+    return {"available": bool(settings.lab_local_test_mode and _is_local_lab_request(request))}
+
+
+@router.post("/admin/lab/reading")
+def run_reading_lab(
+    body: LabReadingInput,
+    user: dict = Depends(lab_user),
+    db: Session = Depends(get_db),
+):
+    """Run a local structured experiment and append its diagnostics to the private lab log."""
+    if is_crisis(body.question):
+        raise HTTPException(422, "Кризисные вопросы нельзя отправлять в экспериментальный расклад")
+    try:
+        catalog(body.deck)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(422, "Колода не найдена") from exc
+    stored = db.get(Setting, "runtime")
+    runtime = stored.value if stored else {}
+    runtime = {
+        "ollama_chat_model": runtime.get("ollama_chat_model", get_settings().ollama_chat_model),
+        "temperature": get_settings().structured_reading_temperature,
+        "max_interpretation_tokens": runtime.get(
+            "max_interpretation_tokens", get_settings().max_interpretation_tokens
+        ),
+        "max_interpretation_chars": runtime.get(
+            "max_interpretation_chars", get_settings().max_interpretation_chars
+        ),
+    }
+    lab_request = {
+        "question": body.question.strip(),
+        "deck": body.deck,
+        "spread_id": body.spread_id,
+        "draws": [item.model_dump() for item in body.draws],
+        "runtime_settings": runtime,
+    }
+    try:
+        from app.services.structured_reading import interpret_structured_reading
+
+        result = interpret_structured_reading(lab_request)
+    except Exception as exc:
+        log.exception("Experimental structured reading failed")
+        try:
+            append_lab_run(
+                lab_request,
+                {"status": "error", "error_type": type(exc).__name__, "error": str(exc)[:1000]},
+            )
+        except Exception:
+            log.exception("Could not append failed experimental lab run log")
+        detail = f"Не удалось получить структурированную трактовку: {str(exc)[:240]}"
+        raise HTTPException(502, detail) from exc
+    raw_model_responses = result.pop("raw_model_responses", [])
+    try:
+        result["run_id"] = append_lab_run(
+            lab_request, {**result, "raw_model_responses": raw_model_responses}
+        )
+    except Exception:
+        log.exception("Could not append experimental lab run log")
+    return result
+
+
+@router.get("/worker/jobs", dependencies=[Depends(worker_auth)])
+def next_job(db: Session = Depends(get_db)):
+    job = claim(db, get_settings().worker_lease_seconds)
+    if not job:
+        db.commit()
+        return None
+    payload = dict(job.payload)
+    if job.type == "interpret":
+        request = db.get(TarotRequest, payload["request_id"])
+        owner = db.get(User, request.user_id) if request else None
+        draws = (
+            db.scalars(
+                select(Draw).where(Draw.request_id == request.id).order_by(Draw.position_n)
+            ).all()
+            if request
+            else []
+        )
+        positions = (request.spread_json or {}).get("positions", []) if request else []
+        payload.update(
+            {
+                "question": request.question if request else "",
+                "first_name": owner.first_name if owner else "",
+                "deck": request.deck if request else "jane_austen",
+                "spread": request.spread_json if request else {},
+                "positions": positions,
+                "draws": [
+                    {
+                        "position_n": d.position_n,
+                        "card_id": d.card_id,
+                        "reversed": d.reversed,
+                        "position_title": positions[d.position_n - 1]["title"]
+                        if d.position_n <= len(positions)
+                        else f"Позиция {d.position_n}",
+                    }
+                    for d in draws
+                ],
+            }
+        )
+    runtime = db.get(Setting, "runtime")
+    if runtime:
+        payload["runtime_settings"] = runtime.value
+    result = {"id": job.id, "type": job.type, "payload": payload, "attempts": job.attempts}
+    db.commit()
+    return result
+
+
+@router.post("/worker/jobs/{job_id}/complete", dependencies=[Depends(worker_auth)])
+async def complete_job(job_id: int, body: CompleteJob, db: Session = Depends(get_db)):
+    job = db.get(Job, job_id)
+    if not job or job.status != "running":
+        raise HTTPException(404, "Активная задача не найдена")
+    request = db.get(TarotRequest, job.payload.get("request_id"))
+    if body.error:
+        job.last_error = body.error[:1000]
+        job.status = "failed" if job.attempts >= 3 else "queued"
+        if job.status == "queued":
+            job.available_at = datetime.now(UTC) + timedelta(seconds=2**job.attempts)
+        elif request:
+            request.status = transition(request.status, RequestStatus.FAILED).value
+            request.failure_reason = (
+                f"Ошибка фоновой задачи: {(job.last_error or 'неизвестно')[:500]}"
+            )
+            audit(db, "job_failed", request.id)
+    else:
+        job.status = "done"
+        if request and job.type == "propose_spread":
+            request.spread_json = body.result["spread"]
+            request.failure_reason = "; ".join(body.result.get("flags", [])) or None
+            request.status = transition(request.status, RequestStatus.SPREAD_READY).value
+        elif request and job.type == "interpret":
+            version = (
+                db.scalar(
+                    select(func.max(Interpretation.version)).where(
+                        Interpretation.request_id == request.id
+                    )
+                )
+                or 0
+            ) + 1
+            db.add(
+                Interpretation(
+                    request_id=request.id,
+                    version=version,
+                    text=body.result["text"],
+                    model=body.result.get("model", "mock"),
+                    flags=body.result.get("flags", []),
+                )
+            )
+            request.status = transition(request.status, RequestStatus.DRAFT_READY).value
+    db.commit()
+    runtime = db.get(Setting, "runtime")
+    auto_send = runtime.value.get("auto_send", False) if runtime else get_settings().auto_send
+    if body.error and job.status == "failed" and request:
+        await notify_admin_failure(request.id, request.failure_reason or "Ошибка фоновой задачи")
+    if (
+        not body.error
+        and job.type == "interpret"
+        and request
+        and auto_send
+        and not body.result.get("flags")
+    ):
+        item = db.scalar(
+            select(Interpretation)
+            .where(Interpretation.request_id == request.id)
+            .order_by(Interpretation.version.desc())
+        )
+        owner = db.get(User, request.user_id)
+        if item and owner:
+            try:
+                await send_client_message(owner.telegram_id, item.text)
+                item.status = "sent"
+                request.status = transition(request.status, RequestStatus.SENT).value
+                db.commit()
+            except Exception:
+                log.exception("Auto-send failed for request %s", request.id)
+                request.failure_reason = "Автоотправка не удалась; проверьте черновик вручную"
+                audit(db, "auto_delivery_failed", request.id)
+                db.commit()
+                await notify_admin_failure(request.id, request.failure_reason)
+    return {"status": job.status}
