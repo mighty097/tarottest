@@ -49,13 +49,20 @@ def split_telegram_text(value: str, limit: int = 4000) -> list[str]:
     return chunks
 
 
-async def notify_new_request(request_id: int, first_name: str, question: str, title: str) -> None:
+async def notify_new_request(
+    request_id: int, first_name: str, question: str, title: str, *, priority: bool = False
+) -> None:
     settings = get_settings()
     if not settings.bot_token or not settings.admins:
         return
     bot = make_bot()
+    heading = (
+        "<b>ПРИОРИТЕТ: требуется личное внимание ведущего</b>"
+        if priority
+        else "<b>Новая заявка на расклад</b>"
+    )
     text = (
-        "<b>Новая заявка на расклад</b>\n"
+        f"{heading}\n"
         f"Клиент: {html.escape(first_name or 'Без имени')}\n"
         f"Тема: {html.escape(title)}\n"
         f"Вопрос: {html.escape(question or 'Готовый расклад')}"
@@ -82,11 +89,15 @@ async def notify_new_request(request_id: int, first_name: str, question: str, ti
         await bot.session.close()
 
 
-async def send_client_message(telegram_id: int, text: str) -> None:
+async def send_client_message(
+    telegram_id: int, text: str, *, html_chunks: list[str] | None = None
+) -> None:
     bot = make_bot()
     try:
-        for chunk in split_telegram_text(text):
-            await bot.send_message(telegram_id, html.escape(chunk))
+        chunks = html_chunks if html_chunks is not None else split_telegram_text(text)
+        for chunk in chunks:
+            safe_chunk = chunk if html_chunks is not None else html.escape(chunk)
+            await bot.send_message(telegram_id, safe_chunk)
     finally:
         await bot.session.close()
 

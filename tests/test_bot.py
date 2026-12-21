@@ -1,3 +1,6 @@
+import asyncio
+
+import bot.telegram as telegram
 from bot.telegram import split_telegram_text
 
 
@@ -13,3 +16,28 @@ def test_telegram_chunks_preserve_text_and_limit():
 def test_long_single_word_is_split():
     chunks = split_telegram_text("x" * 250, limit=100)
     assert [len(chunk) for chunk in chunks] == [100, 100, 50]
+
+
+def test_client_sender_preserves_only_renderer_supplied_html(monkeypatch):
+    sent = []
+
+    class Session:
+        async def close(self):
+            return None
+
+    class FakeBot:
+        session = Session()
+
+        async def send_message(self, telegram_id, text):
+            sent.append((telegram_id, text))
+
+    monkeypatch.setattr(telegram, "make_bot", FakeBot)
+    asyncio.run(telegram.send_client_message(42, "<b>plain input</b>"))
+    asyncio.run(
+        telegram.send_client_message(42, "editable text", html_chunks=["<b>renderer output</b>"])
+    )
+
+    assert sent == [
+        (42, "&lt;b&gt;plain input&lt;/b&gt;"),
+        (42, "<b>renderer output</b>"),
+    ]

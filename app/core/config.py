@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -18,6 +19,7 @@ class Settings(BaseSettings):
     worker_poll_seconds: int = 3
     worker_lease_seconds: int = 180
     mock_llm: bool = True
+    reading_pipeline: Literal["structured", "legacy"] = "structured"
     ollama_host: str = "http://127.0.0.1:11434"
     ollama_chat_model: str = "qwen3.5:9b"
     ollama_audit_model: str = "gemma4:12b"
@@ -26,9 +28,10 @@ class Settings(BaseSettings):
     ollama_retries: int = 2
     temperature: float = 0.7
     structured_reading_temperature: float = 0.35
-    max_interpretation_tokens: int = 1600
+    max_interpretation_tokens: int = 3072
+    ollama_num_ctx: int = 8192
     default_deck: str = "jane_austen"
-    max_spread_positions: int = 10
+    max_spread_positions: int = 14
     max_interpretation_chars: int = 2500
     enable_reversals: bool = False
     auto_send: bool = False

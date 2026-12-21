@@ -30,6 +30,8 @@ class TarotRequest(Base):
     spread_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     mode: Mapped[str] = mapped_column(String(20), default="custom")
     crisis_flag: Mapped[bool] = mapped_column(Boolean, default=False)
+    sensitive_flag: Mapped[bool] = mapped_column(Boolean, default=False)
+    sensitive_reviewed: Mapped[bool] = mapped_column(Boolean, default=False)
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
 
@@ -54,6 +56,14 @@ class Interpretation(Base):
     version: Mapped[int] = mapped_column(Integer)
     text: Mapped[str] = mapped_column(Text)
     model: Mapped[str] = mapped_column(String(100), default="mock")
+    pipeline: Mapped[str] = mapped_column(String(20), default="legacy")
+    structured: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    facts: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    metrics: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    telegram_html: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    flag_details: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    generated_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    edit_stats: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="draft")
     flags: Mapped[list] = mapped_column(JSON, default=list)
 

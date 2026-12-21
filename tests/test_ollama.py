@@ -4,6 +4,45 @@ from app.services.catalog import catalog
 from app.services.ollama import OllamaClient, interpret_with_ollama, propose_spread_with_ollama
 
 
+def test_ollama_json_chat_disables_thinking_and_records_runtime_metrics(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "message": {"content": '{"ok":true}', "thinking": ""},
+                "total_duration": 2_000_000,
+                "load_duration": 100_000,
+                "prompt_eval_duration": 300_000,
+                "eval_duration": 500_000,
+                "prompt_eval_count": 20,
+                "eval_count": 8,
+                "done_reason": "stop",
+            }
+
+    def fake_post(url, *, json, timeout):
+        captured.update({"url": url, "body": json, "timeout": timeout})
+        return FakeResponse()
+
+    monkeypatch.setattr("app.services.ollama.httpx.post", fake_post)
+    client = OllamaClient({"ollama_chat_model": "qwen3.5:9b", "temperature": 0.35})
+    result = client.chat(
+        [{"role": "user", "content": "Return JSON"}],
+        schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
+    )
+
+    assert result == '{"ok":true}'
+    assert captured["body"]["think"] is False
+    assert captured["body"]["format"]["type"] == "object"
+    assert captured["body"]["options"]["num_ctx"] == 8192
+    assert client.call_metrics[0]["thinking_chars"] == 0
+    assert client.call_metrics[0]["prompt_eval_count"] == 20
+    assert client.call_metrics[0]["eval_count"] == 8
+
+
 def test_ollama_proposal_validates_and_uses_dataset_spread(monkeypatch):
     _, spreads, _ = catalog()
     selected = next(item for item in spreads if item["id"] == "three_ppf")

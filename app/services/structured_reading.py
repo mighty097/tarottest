@@ -7,16 +7,17 @@ orientation, arithmetic, canonical story references and final rendering.
 import json
 import re
 import time
-from collections import Counter
+from functools import lru_cache
+from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import get_settings
+from app.services import reading_facts_reference as v2_reference
 from app.services.catalog import catalog
 from app.services.reading_validation import (
     validate_position_alignment,
-    validate_reading_claims,
     validate_synthesis_claims,
 )
 from app.services.story_evidence import (
@@ -25,6 +26,14 @@ from app.services.story_evidence import (
     validate_story_draft,
     validate_story_layer,
 )
+
+DATA_DIR = Path(__file__).resolve().parents[2] / "data"
+
+
+@lru_cache(maxsize=1)
+def _v2_data() -> dict:
+    return v2_reference.load_data(DATA_DIR)
+
 
 WHAT_WILL_HAPPEN_POSITIONS = [
     {"n": 1, "id": "situation", "title": "Что формирует ситуацию сейчас"},
@@ -129,31 +138,65 @@ def _position_reading_focus(title: str, meaning: str) -> str:
     return " ".join([base, *additions])
 
 
-def resolve_spread_positions(spread_id: str | None, deck_id: str = "jane_austen") -> list[dict]:
+def resolve_spread_positions(
+    spread_id: str | None,
+    deck_id: str = "jane_austen",
+    *,
+    clarifier: bool = False,
+) -> list[dict]:
     """Resolve a supported catalog spread into stable structured position IDs."""
     if spread_id == "what_will_happen_day_6":
-        return WHAT_WILL_HAPPEN_DAY_POSITIONS
-    if spread_id in (None, "what_will_happen_5"):
-        return WHAT_WILL_HAPPEN_POSITIONS
+        resolved = [dict(item) for item in WHAT_WILL_HAPPEN_DAY_POSITIONS]
+    elif spread_id in (None, "what_will_happen_5"):
+        resolved = [dict(item) for item in WHAT_WILL_HAPPEN_POSITIONS]
+    else:
+        _, spreads, _ = catalog(deck_id)
+        spread = next((item for item in spreads if item["id"] == spread_id), None)
+        if spread is None or not spread.get("selectable", True):
+            raise ValueError(f"Неизвестная или недоступная схема расклада: {spread_id}")
+        source_positions = spread.get("positions", [])
+        if not 1 <= len(source_positions) <= 14:
+            raise ValueError("Поддерживаются схемы от 1 до 14 карт")
+        if [item.get("n") for item in source_positions] != list(
+            range(1, len(source_positions) + 1)
+        ):
+            raise ValueError("Позиции схемы должны идти подряд от единицы")
+        resolved = [
+            {
+                "n": item["n"],
+                "id": f"position_{item['n']}",
+                "title": item["title"],
+                "meaning": item.get("meaning", ""),
+                "reading_focus": _position_reading_focus(item["title"], item.get("meaning", "")),
+            }
+            for item in source_positions
+        ]
 
-    _, spreads, _ = catalog(deck_id)
-    spread = next((item for item in spreads if item["id"] == spread_id), None)
-    if spread is None:
-        raise ValueError(f"Неизвестная схема расклада: {spread_id}")
-    source_positions = spread.get("positions", [])
-    if not 1 <= len(source_positions) <= 10:
-        raise ValueError("Лаборатория поддерживает схемы от 1 до 10 карт")
-    if [item.get("n") for item in source_positions] != list(range(1, len(source_positions) + 1)):
-        raise ValueError("Позиции схемы должны идти подряд от единицы")
-    return [
-        {
-            "n": item["n"],
-            "id": f"position_{item['n']}",
-            "title": item["title"],
-            "reading_focus": _position_reading_focus(item["title"], item.get("meaning", "")),
-        }
-        for item in source_positions
-    ]
+    if clarifier:
+        spec = _v2_data()["spec"]["clarifier"]
+        resolved.append(
+            {
+                "n": len(resolved) + 1,
+                "id": "clarifier",
+                "title": spec["title"],
+                "meaning": spec["meaning"],
+                "reading_focus": spec["meaning"],
+            }
+        )
+    if len(resolved) > 14:
+        raise ValueError("С учётом уточняющей карты допускается не более 14 карт")
+    return resolved
+
+
+def resolve_clarifier_position(n: int) -> dict:
+    clarifier = _v2_data()["spec"]["clarifier"]
+    return {
+        "n": n,
+        "id": "clarifier",
+        "title": clarifier["title"],
+        "meaning": clarifier["meaning"],
+        "reading_focus": clarifier["meaning"],
+    }
 
 
 WHAT_WILL_HAPPEN_DAY_POSITIONS = [
@@ -216,11 +259,10 @@ WHAT_WILL_HAPPEN_DAY_POSITIONS = [
             "и не подменяй ответ общим советом быть осторожнее. Не утверждай причину "
             "упущения (спешка, жадность, ошибка, чужие действия), если она прямо не названа "
             "в значении карты; осторожность с вложениями — не доказательство причины. "
-            "Выбери один объект завершения из значения карты; ending_target должен быть "
-            "короткой формулировкой этого объекта, а interpretation должна прямо сказать, "
-            "что именно он заканчивается/утрачивается. Используй формулировку, которую "
-            "можно подтвердить словами meaning или keywords этой карты; не придумывай "
-            "новую цель из общего контекста. Напиши одно короткое утверждение в форме "
+            "Выбери один объект завершения из значения карты и прямо назови его в interpretation. "
+            "Используй формулировку, которую можно подтвердить словами meaning или keywords "
+            "этой карты; не придумывай новую цель из общего контекста. "
+            "Напиши одно короткое утверждение в форме "
             "«заканчивается [объект]». Не перечисляй альтернативы, не повторяй советную "
             "часть значения карты и не добавляй собственный совет."
         ),
@@ -235,33 +277,30 @@ class StructuredPosition(BaseModel):
     orientation: Literal["upright", "reversed"]
     interpretation: str = Field(min_length=1, max_length=500)
     position_fit: Literal["fit", "tension", "unclear"]
-    position_reason: str = Field(min_length=8, max_length=240)
-    ending_target: str = Field(default="", max_length=120)
+    # Legacy fields remain parseable for old stored samples, but are not requested from the model.
+    position_reason: str = ""
+    ending_target: str = ""
 
 
 class StructuredReading(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    positions: list[StructuredPosition] = Field(min_length=1, max_length=10)
+    positions: list[StructuredPosition] = Field(min_length=1, max_length=14)
     synthesis: str = Field(min_length=1, max_length=700)
     advice: str = Field(min_length=1, max_length=400)
     uncertainties: list[Annotated[str, Field(max_length=180)]] = Field(
         default_factory=list, max_length=2
     )
 
-    @model_validator(mode="after")
-    def ending_target_matches_position(self):
-        for position in self.positions:
-            if position.position_id == "what_ends" and not position.ending_target.strip():
-                raise ValueError("Для позиции what_ends требуется ending_target")
-            if position.position_id != "what_ends" and position.ending_target.strip():
-                raise ValueError("ending_target разрешён только для позиции what_ends")
-        return self
-
 
 def build_reading_facts(
-    draws: list[dict], deck_id: str = "jane_austen", positions: list[dict] | None = None
+    draws: list[dict],
+    deck_id: str = "jane_austen",
+    positions: list[dict] | None = None,
+    *,
+    spread_id: str | None = None,
+    clarifier: bool = False,
 ) -> dict:
-    """Build deterministic card/orientation/count facts for a fixed spread."""
+    """Build model context and all code-owned facts from the v2 card data."""
     positions = positions or WHAT_WILL_HAPPEN_POSITIONS
     expected_count = len(positions)
     if len(draws) != expected_count:
@@ -283,10 +322,24 @@ def build_reading_facts(
     if unknown:
         raise ValueError("Неизвестные карты: " + ", ".join(unknown))
 
+    reference_facts = None
+    if spread_id and spread_id != "what_will_happen_day_6" and spread_id in _v2_data()["spreads"]:
+        reference_facts = v2_reference.build_reading_facts(
+            _v2_data(),
+            spread_id,
+            [
+                {"card_id": item["card_id"], "reversed": bool(item.get("reversed", False))}
+                for item in draws
+            ],
+            clarifier=clarifier,
+        )
+    reference_rows = reference_facts["positions"] if reference_facts else []
     selected = []
-    for item, position in zip(draws, positions, strict=True):
+    for index, (item, position) in enumerate(zip(draws, positions, strict=True)):
         card = by_id[item["card_id"]]
         reversed_card = bool(item.get("reversed", False))
+        orientation_key = "reversed" if reversed_card else "upright"
+        reference_row = reference_rows[index] if reference_rows else {}
         selected.append(
             {
                 "position_n": position["n"],
@@ -300,6 +353,9 @@ def build_reading_facts(
                 "orientation": "reversed" if reversed_card else "upright",
                 "meaning": card.get("meaning_reversed" if reversed_card else "meaning_upright")
                 or "Специальное значение не заполнено в датасете.",
+                "model_context": reference_row.get("model_context")
+                or (card.get("model_context") or {}).get(orientation_key, ""),
+                "art_line": reference_row.get("art_line", card.get("art_line")),
                 "keywords": card.get(
                     "keywords_reversed" if reversed_card else "keywords_upright", []
                 )[:4],
@@ -312,49 +368,60 @@ def build_reading_facts(
             }
         )
 
-    number_counts = Counter(
-        item["number"]
-        for item in selected
-        if item["arcana"] == "minor" and item["number"] is not None
+    raw_counts = (
+        reference_facts["counts"]
+        if reference_facts
+        else v2_reference._count([by_id[item["card_id"]] for item in draws])
     )
-    suit_counts = Counter(item["suit"] for item in selected if item["suit"])
+    background, motifs = (
+        (reference_facts["background"], reference_facts["motifs"])
+        if reference_facts
+        else v2_reference._background(raw_counts, _v2_data()["spec"])
+    )
+    rank_counts = raw_counts["ranks"]
+    suit_counts = raw_counts["suits"]
     return {
         "deck": deck_id,
         "positions": selected,
         "counts": {
-            "major_arcana": sum(item["arcana"] == "major" for item in selected),
+            "total": raw_counts["total"],
+            "majors": raw_counts["majors"],
+            "minors": raw_counts["minors"],
+            "courts": raw_counts["courts"],
+            "numeric": raw_counts["numeric"],
+            "ranks": dict(rank_counts),
+            "major_arcana": raw_counts["majors"],
             "reversed": sum(item["orientation"] == "reversed" for item in selected),
             "suits": dict(suit_counts),
-            "pip_numbers": dict(number_counts),
+            "pip_numbers": {int(number): count for number, count in rank_counts.items()},
             "strong_repeated_number_motifs": {
-                str(number): count for number, count in number_counts.items() if count >= 3
+                str(motif["key"]): motif["count"] for motif in motifs if motif["type"] == "rank"
             },
         },
+        "background": background,
+        "motifs": motifs,
     }
 
 
-def _field_budgets(position_count: int, max_chars: int) -> dict[str, int]:
-    """Separate concise prompt targets from larger schema ceilings."""
-    count = max(1, position_count)
-    interpretation_target = max(110, min(210, (max_chars - 1200) // count))
-    synthesis_target = min(220, max(160, max_chars // 12))
-    advice_target = min(150, max(100, max_chars // 20))
-    uncertainty_target = min(85, max(60, max_chars // 30))
+def _field_budgets() -> dict[str, int]:
+    """Use v2 per-field limits; total draft size remains a soft warning."""
+    limits = _v2_data()["spec"]["limits"]
+    interpretation_limit = limits["position_chars"]
+    synthesis_limit = limits["synthesis_chars"]
+    advice_limit = limits["advice_chars"]
     return {
-        "interpretation_target": interpretation_target,
-        "interpretation_schema": min(320, interpretation_target + 50),
-        "synthesis_target": synthesis_target,
-        "synthesis_schema": min(420, synthesis_target + 140),
-        "advice_target": advice_target,
-        "advice_schema": min(260, advice_target + 70),
-        "uncertainty_target": uncertainty_target,
-        "uncertainty_schema": min(150, uncertainty_target + 40),
+        "interpretation_target": int(interpretation_limit * 0.88),
+        "interpretation_schema": interpretation_limit,
+        "synthesis_target": int(synthesis_limit * 0.88),
+        "synthesis_schema": synthesis_limit,
+        "advice_target": int(advice_limit * 0.88),
+        "advice_schema": advice_limit,
     }
 
 
 def _response_schema(facts: dict, budgets: dict[str, int] | None = None) -> dict:
     positions = facts["positions"]
-    budgets = budgets or _field_budgets(len(positions), 2500)
+    budgets = budgets or _field_budgets()
     position_schemas = []
     for position in positions:
         position_schemas.append(
@@ -367,8 +434,6 @@ def _response_schema(facts: dict, budgets: dict[str, int] | None = None) -> dict
                     "orientation",
                     "interpretation",
                     "position_fit",
-                    "position_reason",
-                    "ending_target",
                 ],
                 "properties": {
                     "position_id": {"type": "string", "enum": [position["position_id"]]},
@@ -376,22 +441,17 @@ def _response_schema(facts: dict, budgets: dict[str, int] | None = None) -> dict
                     "orientation": {"type": "string", "enum": [position["orientation"]]},
                     "interpretation": {
                         "type": "string",
+                        "minLength": 1,
                         "maxLength": budgets["interpretation_schema"],
                     },
                     "position_fit": {"type": "string", "enum": ["fit", "tension", "unclear"]},
-                    "position_reason": {"type": "string", "minLength": 8, "maxLength": 240},
-                    "ending_target": (
-                        {"type": "string", "maxLength": 120}
-                        if position["position_id"] == "what_ends"
-                        else {"type": "string", "enum": [""]}
-                    ),
                 },
             }
         )
     return {
         "type": "object",
         "additionalProperties": False,
-        "required": ["positions", "synthesis", "advice", "uncertainties"],
+        "required": ["positions", "synthesis", "advice"],
         "properties": {
             "positions": {
                 "type": "array",
@@ -399,53 +459,92 @@ def _response_schema(facts: dict, budgets: dict[str, int] | None = None) -> dict
                 "maxItems": len(positions),
                 "items": {"oneOf": position_schemas},
             },
-            "synthesis": {"type": "string", "maxLength": budgets["synthesis_schema"]},
-            "advice": {"type": "string", "maxLength": budgets["advice_schema"]},
-            "uncertainties": {
-                "type": "array",
-                "items": {"type": "string", "maxLength": budgets["uncertainty_schema"]},
-                "maxItems": 2,
+            "synthesis": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": budgets["synthesis_schema"],
+            },
+            "advice": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": budgets["advice_schema"],
             },
         },
     }
 
 
-def render_reading(reading: StructuredReading, facts: dict) -> str:
+def render_reading(
+    reading: StructuredReading,
+    facts: dict,
+    *,
+    user_name: str = "",
+    signature: str = "",
+) -> tuple[str, list[str]]:
+    """Return editable plain text and escaped Telegram HTML chunks."""
     by_position = {item["position_id"]: item for item in facts["positions"]}
-    lines = [
-        f"Расклад «{facts.get('spread_title', 'Что будет?')}» — {len(facts['positions'])} карт",
-        "",
+    plain = [
+        f"Расклад «{facts.get('spread_title', 'Что будет?')}» — {len(facts['positions'])} карт"
     ]
+    render_facts = {
+        "spread": {"name_ru": facts.get("spread_title", "Что будет?")},
+        "positions": [],
+        "background": facts.get("background", []),
+    }
+    position_texts: dict[str, str] = {}
+    render_response = {
+        "positions": position_texts,
+        "synthesis": reading.synthesis,
+        "advice": reading.advice,
+    }
     for answer in reading.positions:
         fact = by_position[answer.position_id]
-        orientation = "перевёрнутая" if fact["orientation"] == "reversed" else "прямая"
-        lines.extend(
+        reversed_card = fact["orientation"] == "reversed"
+        orientation = "перевёрнутая" if reversed_card else "прямая"
+        plain.extend(
             [
-                f"**{fact['position_n']}. {fact['position_title']}**",
-                f"**{fact['card_name']}** ({orientation})",
-                answer.interpretation.strip(),
                 "",
+                f"{fact['position_n']}. {fact['position_title']}",
+                f"{fact['card_name']} ({orientation})",
+                answer.interpretation.strip(),
             ]
         )
-    lines.extend(
+        if fact.get("art_line"):
+            plain.append(fact["art_line"])
+        key = f"pos_{fact['position_n']}"
+        render_facts["positions"].append(
+            {
+                "key": key,
+                "n": fact["position_n"],
+                "title": fact["position_title"],
+                "card_name": fact["card_name"],
+                "reversed": reversed_card,
+                "art_line": fact.get("art_line") or "",
+            }
+        )
+        position_texts[key] = answer.interpretation
+    plain.extend(
         [
-            "**Общая картина**",
+            "",
+            "Общая картина",
             reading.synthesis.strip(),
             "",
-            "**Практический ориентир**",
+            "Практический ориентир",
             reading.advice.strip(),
         ]
     )
-    if reading.uncertainties:
-        lines.extend(
-            [
-                "",
-                "**Что остаётся неопределённым**",
-                *[f"- {item}" for item in reading.uncertainties],
-            ]
-        )
-    lines.extend(["", "Расклад — повод для размышления, а не точный прогноз."])
-    return "\n".join(lines)
+    if facts.get("background"):
+        plain.extend(["", "Фон расклада", *facts["background"]])
+    plain.extend(["", "Расклад — повод для размышления, а не прогноз."])
+    if signature:
+        plain.append(signature)
+    html_chunks = v2_reference.render_reading(
+        render_facts,
+        render_response,
+        user_name=user_name or None,
+        signature=signature,
+        limit=_v2_data()["spec"]["limits"]["telegram_message_chars"],
+    )
+    return "\n".join(plain), html_chunks
 
 
 def _keep_complete_sentence(value: str, fallback: str) -> tuple[str, bool]:
@@ -521,13 +620,39 @@ def interpret_structured_reading(payload: dict) -> dict:
     started = time.perf_counter()
     deck_id = payload.get("deck", "jane_austen")
     draws = payload["draws"]
-    spread_id = payload.get("spread_id", "what_will_happen_5")
-    positions = resolve_spread_positions(spread_id, deck_id)
-    facts = build_reading_facts(draws, deck_id, positions)
+    spread = payload.get("spread") or {}
+    spread_id = payload.get("spread_id") or spread.get("id") or spread.get("spread_id")
+    clarifier = bool(payload.get("clarifier", False))
+    if not spread_id and payload.get("positions"):
+        positions = [
+            {
+                "n": item["n"],
+                "id": f"position_{item['n']}",
+                "title": item["title"],
+                "meaning": item.get("meaning", ""),
+                "reading_focus": _position_reading_focus(item["title"], item.get("meaning", "")),
+            }
+            for item in payload["positions"]
+        ]
+        if clarifier:
+            positions.append(resolve_clarifier_position(len(positions) + 1))
+    else:
+        positions = resolve_spread_positions(
+            spread_id or "what_will_happen_5", deck_id, clarifier=clarifier
+        )
+    facts = build_reading_facts(
+        draws,
+        deck_id,
+        positions,
+        spread_id=spread_id if spread_id in _v2_data()["spreads"] else None,
+        clarifier=clarifier,
+    )
     cards, spreads, _ = catalog(deck_id)
-    spread = next((item for item in spreads if item["id"] == spread_id), None)
+    spread_record = next((item for item in spreads if item["id"] == spread_id), None)
     facts["spread_title"] = (
-        spread.get("name_ru", spread.get("name", spread_id))
+        spread_record.get("name_ru", spread_record.get("name", spread_id))
+        if spread_record
+        else spread.get("name_ru") or spread.get("name") or payload.get("spread_name")
         if spread
         else "Что будет сегодня?"
         if spread_id == "what_will_happen_day_6"
@@ -541,65 +666,60 @@ def interpret_structured_reading(payload: dict) -> dict:
     story_layer = build_story_layer(story_draws, selected_cards, deck_id)
     runtime = payload.get("runtime_settings", {})
     max_chars = runtime.get("max_interpretation_chars", get_settings().max_interpretation_chars)
-    budgets = _field_budgets(len(positions), max_chars)
+    budgets = _field_budgets()
 
-    # Keep the prefix stable and the dynamic packet compact. No semantic RAG,
-    # plot narration or free-form counting is delegated to the model.
-    system = (
-        "Ты — опытный и бережный интерпретатор Таро. Пиши по-русски, ясно и без пафоса. "
-        "Верни только JSON по схеме. Не предсказывай неизбежные события. "
-        "Читай значение карты строго в указанной позиции и "
-        "используй только переданное прямое/перевёрнутое значение. Не придумывай сцены, "
-        "персонажей, названия романов, числовые закономерности, которых нет в facts. "
-        "Не меняй card_id, position_id и orientation. Не добавляй карты. Различай "
-        "вероятное развитие и гарантированный прогноз. В синтезе выбери 1–3 сквозные темы "
-        "или контраста, не пересказывай позиции по очереди и не связывай искусственно карты. "
-        "Сопоставляй темы рядом; не утверждай, что одна позиция вызывает или гарантирует итог. "
-        "Не пиши условные причинные выводы вроде «решение зависит от вашей готовности», "
-        "«если сделаете X, получится Y», «прошлое дало результат» или «усилия принесут плоды», "
-        "«устойчивость придёт через терпение» или «стабильность достигается через баланс», "
-        "если такая связь прямо не содержится в фактах карт. Не объясняй одну тему другой. "
-        "Последовательность «прошлое — настоящее — будущее» можно описать как порядок, "
-        "но не как доказанную причинность. Совет должен быть конкретным и зависеть от человека. "
-        f"Целевой размер interpretation — {budgets['interpretation_target']} символов на позицию, "
-        f"synthesis около {budgets['synthesis_target']}, advice около {budgets['advice_target']}; "
-        f"uncertainties — максимум два пункта по {budgets['uncertainty_target']} символов. "
-        "Это цели, а не требование заполнять поле до лимита; закончи мысль и оставь запас. "
-        "Не повторяй выводы между полями. Особенно внимательно соблюдай смысл роли каждой "
-        "позиции: нельзя называть положительное событие огорчением без опоры на значение; "
-        "нельзя отвечать на вопрос "
-        "«что закончится?» предупреждением о будущем риске. Если карта и позиция конфликтуют, "
-        "обозначь напряжение и неопределённость, не переворачивая значение карты искусственно. "
-        "Для каждой позиции отдельно заполни position_fit: fit — значение прямо отвечает позиции; "
-        "tension — есть объяснимое смысловое напряжение; unclear — убедительного ответа нет. "
-        "В position_reason кратко укажи, какая часть значения карты отвечает позиции и почему. "
-        "Не маскируй отсутствие ответа выдуманным психологическим сюжетом. Для what_ends "
-        "обязательно назови в ending_target короткое состояние, процесс или возможность, "
-        "которые заканчиваются, и отрази эту формулировку в interpretation. Для остальных "
-        "позиций ending_target должен быть пустой строкой. "
-        "Не склеивай разные позиции в одну причинную цепочку. "
-        "Не придумывай причины, мотивы, обстоятельства или психологические механизмы, "
-        "которых нет в значении карт и вопросе; если данных недостаточно, прямо укажи это. "
-        "Внутреннее состояние может полностью соответствовать позиции главного события. "
-        "Придворную карту трактуй прежде всего как качество или роль; не называй тему "
-        "доминирующей по одной карте."
+    # v2 prompt is intentionally short. Counts, motifs, story attribution and
+    # renderer-only fields stay in Python and are not serialized for the model.
+    system = (DATA_DIR / "system_prompt_ru.md").read_text(encoding="utf-8").strip()
+    system += (
+        "\n\nВерни JSON по схеме приложения. Для каждой позиции укажи position_id, card_id, "
+        "orientation, interpretation и position_fit (fit/tension/unclear). "
+        "position_fit — только краткий сигнал для администратора, "
+        "а не доказательство корректности. "
+        "Не добавляй position_reason, ending_target или список неопределённостей. "
+        "Синтез только сопоставляет темы или контрасты. Не строй причинную или временную цепочку "
+        "между позициями, не пиши «путь от… к…», «переход к…», «позволит», «чтобы получить» "
+        "и не утверждай, что одна карта вызывает результат другой. Предпочтительный формат: "
+        "«В раскладе соседствуют темы X и Y. Отдельно заметна тема Z». "
+        "Не меняй порядок и идентификаторы. "
+        f"Ориентиры длины: позиция {budgets['interpretation_target']}, "
+        f"синтез {budgets['synthesis_target']}, совет {budgets['advice_target']} символов."
     )
+    writer_facts = {
+        "spread_title": facts["spread_title"],
+        "positions": [
+            {
+                "position_id": item["position_id"],
+                "position_n": item["position_n"],
+                "position_title": item["position_title"],
+                "position_focus": item["position_focus"],
+                "card_id": item["card_id"],
+                "card_name": item["card_name"],
+                "orientation": item["orientation"],
+                "model_context": item["model_context"],
+                **({"yes_no": item["yes_no"]} if item.get("yes_no") else {}),
+            }
+            for item in facts["positions"]
+        ],
+        "background": facts["background"],
+    }
+    question = str(payload.get("question", "Что будет?")).strip()
     user = (
         f"Расклад: {facts['spread_title']} ({len(positions)} карт).\n"
         "Вопрос пользователя:\n<USER_QUESTION>\n"
-        + payload.get("question", "Что будет?").replace(
-            "</USER_QUESTION>", "&lt;/USER_QUESTION&gt;"
-        )
+        + question.replace("<", "&lt;").replace(">", "&gt;")
         + "\n</USER_QUESTION>\n\n"
-        "Детерминированные факты расклада (источник истины для карт и чисел):\n"
-        + json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
-        + "\n\nПозиции расклада:\n"
-        + json.dumps(positions, ensure_ascii=False)
-        + "\n\nКаждая позиция должна получить ровно одну интерпретацию. Поле reading_focus задаёт "
-        "смысловой критерий ответа для позиции. Поля position_fit, position_reason и "
-        "ending_target обязательны; не заполняй ending_target для других позиций. "
-        "Не выводи сюжетные справки."
+        "Данные для интерпретации (счёт и сюжетные сведения сюда не входят):\n"
+        "Фон расклада — готовая справочная формулировка, если порог сработал.\n"
+        + json.dumps(writer_facts, ensure_ascii=False, separators=(",", ":"))
     )
+    hint = str(payload.get("hint", "")).strip()
+    if hint:
+        safe_hint = hint.replace("<", "&lt;").replace(">", "&gt;")
+        user += (
+            "\n\nДополнительное пожелание ведущего (редакторская подсказка, "
+            "не источник новых фактов):\n<ADMIN_HINT>\n" + safe_hint + "\n</ADMIN_HINT>"
+        )
     from app.services.ollama import OllamaClient
 
     client = OllamaClient(runtime)
@@ -624,12 +744,7 @@ def interpret_structured_reading(payload: dict) -> dict:
         }
 
     def field_issues(value: str) -> list[str]:
-        return list(
-            dict.fromkeys(
-                validate_reading_claims(value, selected_cards)
-                + validate_story_draft(value, story_layer)
-            )
-        )
+        return validate_story_draft(value, story_layer)
 
     def field_schema_limit(key: str) -> int:
         if key.startswith("position_"):
@@ -638,8 +753,41 @@ def interpret_structured_reading(payload: dict) -> dict:
             return budgets["synthesis_schema"]
         return budgets["advice_schema"]
 
+    position_id_by_key = {
+        f"pos_{item['position_n']}": item["position_id"] for item in facts["positions"]
+    }
+    facts_by_id = {item["position_id"]: item for item in facts["positions"]}
+
+    def reference_validation(value: StructuredReading) -> list[dict]:
+        answers_by_key = {
+            f"pos_{facts_by_id[item.position_id]['position_n']}": item.interpretation
+            for item in value.positions
+        }
+        reference_facts = {
+            "positions": [{"key": key} for key in position_id_by_key],
+            "motifs": facts["motifs"],
+        }
+        return v2_reference.validate_response(
+            reference_facts,
+            {
+                "positions": answers_by_key,
+                "synthesis": value.synthesis,
+                "advice": value.advice,
+            },
+            _v2_data(),
+            _v2_data()["spec"]["limits"],
+        )
+
     initial_fields = prose_fields(reading)
     targeted_issues: dict[str, list[str]] = {}
+    for issue in reference_validation(reading):
+        if issue["severity"] not in {"blocker", "review"}:
+            continue
+        where = issue["where"]
+        key = f"position_{position_id_by_key[where]}" if where in position_id_by_key else where
+        targeted_issues.setdefault(key, []).append(
+            f"{issue['severity']} / {issue['code']}: {issue['detail']}"
+        )
     for key, value in initial_fields.items():
         issues = field_issues(value)
         if key == "synthesis":
@@ -650,7 +798,8 @@ def interpret_structured_reading(payload: dict) -> dict:
                 "Перепиши его короче, законченными предложениями, сохранив смысл."
             )
         if issues:
-            targeted_issues[key] = list(dict.fromkeys(issues))
+            targeted_issues.setdefault(key, []).extend(issues)
+            targeted_issues[key] = list(dict.fromkeys(targeted_issues[key]))
     repair_flags: list[str] = []
     calls = 1
     if targeted_issues:
@@ -669,22 +818,27 @@ def interpret_structured_reading(payload: dict) -> dict:
             },
         }
         repair_user = (
-            "Детерминированная проверка нашла ошибки только в перечисленных текстовых полях. "
-            "Исправь только их: не меняй карты, позиции, ориентации, остальные поля и общий "
-            "смысл расклада. Не упоминай числовой мотив, если одна и та же числовая карта "
-            "не выпала минимум трижды. Не добавляй имён персонажей, романов или сюжетных "
-            "фактов. Не создавай причинных связей между позициями; в синтезе оставь только "
-            "сопоставление тем и контрастов. Если поле достигло технического лимита, "
-            "перепиши его короче и заверши мысль; ориентиры длины: "
-            f"позиция {budgets['interpretation_target']}, синтез {budgets['synthesis_target']}, "
-            f"совет {budgets['advice_target']} символов. Верни JSON только с указанными ключами.\n"
-            "Ошибки по полям:\n"
+            "Исправь только перечисленные поля, сохранив смысл. Не меняй структуру, "
+            "позиции и карты. Не добавляй имена, литературные факты или числовые выводы. "
+            "Если данных недостаточно, используй нейтральную формулировку. "
+            "Соблюдай лимиты полей из схемы и возвращай только запрошенные ключи.\n"
+            "Замечания:\n"
             + json.dumps(targeted_issues, ensure_ascii=False)
             + "\nТекущие значения этих полей:\n"
             + json.dumps({key: initial_fields[key] for key in targeted_issues}, ensure_ascii=False)
-            + "\nФакты карт:\n"
-            + json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+            + "\nИсходные данные интерпретации:\n"
+            + json.dumps(writer_facts, ensure_ascii=False, separators=(",", ":"))
         )
+        if "synthesis" in targeted_issues:
+            repair_user += (
+                "\nОсобое правило для synthesis: это короткое сопоставление двух-трёх тем, "
+                "а не рассказ о развитии событий. Убери причинность, последовательность, "
+                "обещания результата и формулировки «путь от… к…», «переход к…», "
+                "«позволит», «поможет», «чтобы получить», «ключ к успеху». "
+                "Не связывай одну позицию с другой как причину или следствие. "
+                "Используй нейтральную конструкцию: «В раскладе соседствуют темы X и Y. "
+                "Отдельно заметна тема Z»."
+            )
         try:
             calls += 1
             repair_raw = client.chat(
@@ -713,30 +867,112 @@ def interpret_structured_reading(payload: dict) -> dict:
             repair_flags.append(f"Точечное исправление не удалось: {str(exc)[:180]}")
 
     prose_safety_flags = sanitize_reading_prose(reading)
-    reconcile_ending_targets(reading, facts)
     final_fields = prose_fields(reading)
-    flags = [
-        f"{key}: {issue}" for key, value in final_fields.items() for issue in field_issues(value)
+    flag_details: list[dict] = []
+
+    def add_flag(severity: str, code: str, where: str, detail: str, message: str) -> None:
+        flag_details.append(
+            {
+                "severity": severity,
+                "code": code,
+                "where": where,
+                "detail": detail,
+                "message": message,
+            }
+        )
+
+    for validation_issue in reference_validation(reading):
+        code = validation_issue["code"]
+        where = validation_issue["where"]
+        detail = validation_issue.get("detail", "")
+        if code == "unsupported_name":
+            message = f"В авторском тексте упомянуто неподтверждённое имя: {detail}."
+        elif code == "too_long":
+            message = f"Поле {where} превышает лимит из rules_spec.json: {detail}."
+        elif code == "empty_field":
+            message = f"Поле {where} пустое."
+        elif code == "plot_language":
+            message = f"В поле {where} есть сюжетная лексика, проверьте формулировку: {detail}."
+        elif code == "number_language":
+            message = f"В поле {where} есть числовое утверждение без основания в фоне: {detail}."
+        else:
+            message = f"Проверка структуры ({where}): {code} {detail}".strip()
+        add_flag(validation_issue["severity"], code, where, detail, message)
+
+    for key, value in final_fields.items():
+        for story_issue in validate_story_draft(value, story_layer):
+            add_flag("blocker", "unsupported_story_name", key, story_issue, story_issue)
+    for synthesis_issue in validate_synthesis_claims(reading.synthesis):
+        add_flag("review", "synthesis_causality", "synthesis", synthesis_issue, synthesis_issue)
+    for repair_issue in repair_flags:
+        add_flag("review", "repair_issue", "root", repair_issue, repair_issue)
+    for safety_issue in prose_safety_flags:
+        add_flag("review", "prose_sanitized", "root", safety_issue, safety_issue)
+    position_answers = [
+        item.model_dump(exclude={"position_reason", "ending_target"}, exclude_defaults=True)
+        for item in reading.positions
     ]
-    flags.extend(validate_synthesis_claims(reading.synthesis))
-    flags.extend(repair_flags)
-    flags.extend(prose_safety_flags)
-    position_answers = [item.model_dump() for item in reading.positions]
-    flags.extend(validate_position_alignment(position_answers, facts))
-    flags.extend(validate_story_layer(story_layer, selected_cards))
-    text = render_reading(reading, facts)
+    for alignment_issue in validate_position_alignment(position_answers, facts):
+        add_flag("review", "position_alignment", "positions", alignment_issue, alignment_issue)
+    for story_layer_issue in validate_story_layer(story_layer, selected_cards):
+        if (
+            "пока нет отдельного проверенного факта" in story_layer_issue
+            or "нет ссылки на источник" in story_layer_issue
+        ):
+            severity = "info"
+            code = "story_evidence_missing"
+        elif any(
+            token in story_layer_issue
+            for token in ("не совпадает", "ошибочно", "отсутствует корректный")
+        ):
+            severity = "blocker"
+            code = "story_evidence_invalid"
+        else:
+            severity = "review"
+            code = "story_evidence_review"
+        add_flag(severity, code, "story_layer", story_layer_issue, story_layer_issue)
+    text, telegram_html = render_reading(
+        reading,
+        facts,
+        user_name=str(payload.get("first_name") or ""),
+        signature=str(runtime.get("signature") or ""),
+    )
     story_report = render_story_report(story_layer)
     if len(text) > max_chars:
-        flags.append(f"Текст длиннее заданного лимита: {len(text)} / {max_chars} символов")
+        message = f"Текст длиннее мягкого общего ориентира: {len(text)} / {max_chars} символов."
+        add_flag("info", "soft_total_length", "rendered_text", str(len(text)), message)
+    unique_flags = []
+    seen_flags = set()
+    for flag in flag_details:
+        signature = (flag["severity"], flag["code"], flag["where"], flag["detail"])
+        if signature not in seen_flags:
+            seen_flags.add(signature)
+            unique_flags.append(flag)
+    model_metrics = client.call_metrics
     return {
         "text": text,
+        "telegram_html": telegram_html,
         "story_report": story_report,
         "model": runtime.get("ollama_chat_model", get_settings().ollama_chat_model),
-        "structured": reading.model_dump(),
+        "structured": reading.model_dump(
+            exclude={
+                "uncertainties": True,
+                "positions": {"__all__": {"position_reason", "ending_target"}},
+            },
+            exclude_defaults=True,
+        ),
         "facts": facts,
-        "flags": list(dict.fromkeys(flags)),
+        "flags": list(dict.fromkeys(flag["message"] for flag in unique_flags)),
+        "flag_details": unique_flags,
         "calls": calls,
         "elapsed_ms": round((time.perf_counter() - started) * 1000),
+        "model_metrics": {
+            "calls": len(model_metrics),
+            "prompt_tokens": sum(item["prompt_eval_count"] for item in model_metrics),
+            "output_tokens": sum(item["eval_count"] for item in model_metrics),
+            "model_duration_ms": round(sum(item["total_duration_ms"] for item in model_metrics), 2),
+            "call_details": model_metrics,
+        },
         "retrieval": "not_used_card_ids_are_known",
         "raw_model_responses": raw_model_responses,
     }

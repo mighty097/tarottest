@@ -78,6 +78,11 @@ input[type=range] { accent-color: var(--accent); padding: 0; }
 .comparison-grid h3 { font-size: 16px; font-weight: 400; }
 .comparison-text { min-height: 380px; font-size: 13px; }
 .story-report { min-height: 220px; }
+.flag-info { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; color: var(--muted); font-size: 13px; }
+.flag-info summary { cursor: pointer; color: var(--text); font-weight: 600; }
+.flag-info p { margin: 8px 0 0; line-height: 1.4; }
+.paste-preview { width: 100%; margin: 10px 0; border-collapse: collapse; font-size: 13px; }
+.paste-preview th, .paste-preview td { padding: 8px; border-bottom: 1px solid var(--line); text-align: left; }
 .position-audit { display: grid; gap: 8px; }
 .position-audit article { padding: 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; }
 .position-audit article > span { float: right; color: var(--muted); font: 11px Arial, sans-serif; }

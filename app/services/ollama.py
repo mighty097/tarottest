@@ -1,6 +1,7 @@
 import html
 import json
 import re
+import time
 from pathlib import Path
 
 import httpx
@@ -25,6 +26,7 @@ class OllamaClient:
         self.runtime = runtime or {}
         self.base_url = self.settings.ollama_host.rstrip("/")
         self.timeout = self.settings.ollama_timeout_seconds
+        self.call_metrics: list[dict] = []
 
     def chat(self, messages: list[dict], *, schema: dict | None = None) -> str:
         body: dict = {
@@ -34,6 +36,7 @@ class OllamaClient:
             "think": False,
             "options": {
                 "temperature": self.runtime.get("temperature", self.settings.temperature),
+                "num_ctx": self.runtime.get("ollama_num_ctx", self.settings.ollama_num_ctx),
                 "num_predict": self.runtime.get(
                     "max_interpretation_tokens", self.settings.max_interpretation_tokens
                 ),
@@ -43,11 +46,28 @@ class OllamaClient:
             body["keep_alive"] = self.runtime["keep_alive"]
         if schema:
             body["format"] = schema
+        started = time.perf_counter()
         response = httpx.post(f"{self.base_url}/api/chat", json=body, timeout=self.timeout)
         response.raise_for_status()
-        content = response.json().get("message", {}).get("content", "")
+        data = response.json()
+        content = data.get("message", {}).get("content", "")
         if not content.strip():
             raise ValueError("Ollama вернула пустой ответ")
+        self.call_metrics.append(
+            {
+                "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+                "total_duration_ms": round((data.get("total_duration") or 0) / 1_000_000, 2),
+                "load_duration_ms": round((data.get("load_duration") or 0) / 1_000_000, 2),
+                "prompt_eval_duration_ms": round(
+                    (data.get("prompt_eval_duration") or 0) / 1_000_000, 2
+                ),
+                "eval_duration_ms": round((data.get("eval_duration") or 0) / 1_000_000, 2),
+                "prompt_eval_count": data.get("prompt_eval_count") or 0,
+                "eval_count": data.get("eval_count") or 0,
+                "thinking_chars": len(data.get("message", {}).get("thinking") or ""),
+                "done_reason": data.get("done_reason"),
+            }
+        )
         return content
 
     def embed(self, texts: list[str]) -> np.ndarray:
@@ -201,7 +221,9 @@ def propose_spread_with_ollama(
     choices = [
         {"id": item["id"], "name": item["name_ru"], "when": item["when"]}
         for item in spreads
-        if item.get("positions") and len(item["positions"]) <= max_positions
+        if item.get("selectable", True)
+        and item.get("positions")
+        and len(item["positions"]) <= max_positions
     ]
     schema = {
         "type": "object",

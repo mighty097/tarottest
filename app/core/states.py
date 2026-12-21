@@ -11,6 +11,7 @@ class RequestStatus(StrEnum):
     SENT = "sent"
     REJECTED = "rejected"
     FAILED = "failed"
+    SENSITIVE_REVIEW = "sensitive_review"
 
 
 TRANSITIONS: dict[RequestStatus, set[RequestStatus]] = {
@@ -19,11 +20,17 @@ TRANSITIONS: dict[RequestStatus, set[RequestStatus]] = {
         RequestStatus.SPREAD_READY,
         RequestStatus.REJECTED,
         RequestStatus.FAILED,
+        RequestStatus.SENSITIVE_REVIEW,
     },
     RequestStatus.SPREAD_PENDING: {
         RequestStatus.SPREAD_READY,
         RequestStatus.FAILED,
         RequestStatus.REJECTED,
+    },
+    RequestStatus.SENSITIVE_REVIEW: {
+        RequestStatus.SPREAD_READY,
+        RequestStatus.REJECTED,
+        RequestStatus.FAILED,
     },
     RequestStatus.SPREAD_READY: {
         RequestStatus.CARDS_PENDING,

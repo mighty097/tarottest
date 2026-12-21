@@ -2,6 +2,11 @@
 
 import re
 from collections import Counter
+from pathlib import Path
+
+from app.services.reading_facts_reference import load_data
+
+DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
 SYNTHESIS_CAUSAL_LINK_PATTERN = re.compile(
     r"(?:привед[её]т\s+к|прив[её]ло\s+к|вед[её]т\s+(?:не\s+)?к|из-за\s+"
@@ -17,6 +22,19 @@ SYNTHESIS_CAUSAL_LINK_PATTERN = re.compile(
     r"(?:стабильность|устойчивость|гармония|успех|результат)\s+(?:через|посредством)\s+[а-яё]+|"
     r"(?:стабильность|устойчивость|гармония|успех|результат)\s+"
     r"(?:достигается|обеспечивается|формируется)\s+через|"
+    r"(?:путь|переход|движение|развитие|динамика)\s+от\s+[^.!?]{1,140}\s+"
+    r"(?:через\s+[^.!?]{1,80}\s+)?к\s+|путь\s+от\s+[^.!?]{1,120}\s+к\s+|"
+    r"переход\w*\s+к\s+|может\s+стать\s+шагом\s+к\s+|"
+    r"\bот\s+[^.!?]{1,120}\s+к\s+|путь\w*\s+к\s+[^.!?]{0,80}\s+через\s+|"
+    r"открыва\w*\s+путь\s+к\s+|ключев\w*\s+ресурс\w*\s+для\s+(?:выхода|достижения|получения)|"
+    r"(?:обретени\w*|достижени\w*|получени\w*)[^.!?]{0,100}\s+через\s+|"
+    r"за\s+котор\w*\s+следу\w*|после\s+чего|в\s+итоге|затем|последовательно|"
+    r"акцент\s+смеща\w*\s+на|возвращени\w*\s+к\s+|"
+    r"формиру\w*\s+атмосфер\w*\s*,?\s*когда\s+|"
+    r"выход\w*\s+(?:из\s+[^.!?]{0,80}\s+)?лежит\s+через|"
+    r"ключ\w*\s+к\s+(?:успеху|результату|решению)|"
+    r"чтобы\s+(?:в\s+итоге\s+)?(?:получить|добиться|построить|достичь|обеспечить)|"
+    r"поможет\s+(?:вам\s+)?(?:получить|создать|построить|достичь|перейти|рассеять|сформировать)|"
     r"зависит\s+от\s+(?:вашей|твоей)\s+способности|(?:только|лишь)\s+при\s+[а-яё]+|"
     r"создал[аои]?\s+(?:основу|условия|напряжение|почву)|"
     r"созда[еёю]т\s+(?:основу|условия|напряжение|почву)|"
@@ -153,6 +171,7 @@ def validate_reading_claims(text: str, selected_cards: list[dict]) -> list[str]:
     at least three drawn pip cards share the same number. It defines no special
     symbolism for a descending or ascending sequence of different numbers.
     """
+    minimum_rank_count = load_data(DATA_DIR)["spec"]["number_motif"]["min_count"]
     numeric_cards = [
         card
         for card in selected_cards
@@ -168,16 +187,19 @@ def validate_reading_claims(text: str, selected_cards: list[dict]) -> list[str]:
             f"различаются ({', '.join(map(str, numbers))}); нельзя говорить, что они одинаковые."
         )
 
-    if REPEATED_NUMBER_PATTERN.search(text) and max(counts.values(), default=0) < 3:
+    if (
+        REPEATED_NUMBER_PATTERN.search(text)
+        and max(counts.values(), default=0) < minimum_rank_count
+    ):
         flags.append(
             "Нельзя заявлять о повторяющемся числовом мотиве: правило датасета "
-            "усиливает его только при трёх или более картах одного номера."
+            f"усиливает его только при {minimum_rank_count} или более картах одного номера."
         )
 
     if NUMBER_SEQUENCE_PATTERN.search(text) and len(set(numbers)) > 1:
         flags.append(
             "Датасет не задаёт отдельного значения последовательности разных номеров; "
-            "отмечать можно только реально повторившийся номер по правилу 3+."
+            f"отмечать можно только реально повторившийся номер по правилу {minimum_rank_count}+."
         )
 
     repeated_count_claims = {
@@ -198,11 +220,11 @@ def validate_reading_claims(text: str, selected_cards: list[dict]) -> list[str]:
         )
     for claimed_number in sorted(number for number in repeated_count_claims if number is not None):
         actual_count = counts.get(claimed_number, 0)
-        if actual_count < 3:
+        if actual_count < minimum_rank_count:
             flags.append(
                 f"Нельзя утверждать, что число {claimed_number} повторяется: "
                 f"в раскладе оно встречается {actual_count} раз(а), "
-                "а правило датасета требует не менее трёх карт одного номера."
+                f"а правило датасета требует не менее {minimum_rank_count} карт одного номера."
             )
 
     for match in NUMBER_CARD_COUNT_PATTERN.finditer(text):
@@ -218,7 +240,7 @@ def validate_reading_claims(text: str, selected_cards: list[dict]) -> list[str]:
                 f"{counted_number}, фактически в раскладе {actual_count}."
             )
         tail = text[match.end() : match.end() + 100]
-        if actual_count < 3 and re.search(
+        if actual_count < minimum_rank_count and re.search(
             r"(?:мотив\w*|повтор\w*|усилива\w*|преобладани\w*|доминиру\w*)",
             tail,
             flags=re.IGNORECASE,
@@ -226,52 +248,33 @@ def validate_reading_claims(text: str, selected_cards: list[dict]) -> list[str]:
             flags.append(
                 f"Нельзя усиливать мотив числа {counted_number}: "
                 f"в раскладе оно встречается {actual_count} раз(а), "
-                "а правило датасета требует не менее трёх карт одного номера."
+                f"а правило датасета требует не менее {minimum_rank_count} карт одного номера."
             )
 
     prevalence = NUMBER_PREVALENCE_PATTERN.search(text)
     if prevalence:
         claimed = prevalence.group("digit") or prevalence.group("digit2")
         prevalence_number = _parse_number(claimed)
-        if prevalence_number is not None and counts.get(prevalence_number, 0) < 3:
+        if prevalence_number is not None and counts.get(prevalence_number, 0) < minimum_rank_count:
             flags.append(
                 f"Нельзя говорить о преобладании числа {prevalence_number}: "
                 f"в раскладе оно встречается {counts.get(prevalence_number, 0)} раз(а), "
-                "а правило датасета требует не менее трёх карт одного номера."
+                f"а правило датасета требует не менее {minimum_rank_count} карт одного номера."
             )
 
     return list(dict.fromkeys(flags))
 
 
 def validate_position_alignment(positions: list[dict], facts: dict) -> list[str]:
-    """Validate the model's explicit position-fit assessment.
-
-    This is an audit aid, not a semantic judge: a model-declared tension or
-    uncertainty is surfaced for human review, while missing/mismatched ending
-    targets are mechanically detectable.
-    """
+    """Surface the model's compact position-fit hint for human review."""
     fact_by_id = {item["position_id"]: item for item in facts["positions"]}
     flags: list[str] = []
-
-    def content_roots(value: str) -> set[str]:
-        stop_words = {"или", "что", "это", "для", "при", "после", "перед", "когда"}
-        return {
-            token[:5]
-            for token in re.findall(r"[а-яёa-z0-9]+", value.casefold())
-            if len(token) >= 5 and token not in stop_words
-        }
 
     for answer in positions:
         position_id = answer["position_id"]
         fact = fact_by_id[position_id]
         title = fact["position_title"]
         fit = answer["position_fit"]
-        reason = answer["position_reason"].strip()
-        interpretation = answer["interpretation"].casefold()
-        ending_target = answer["ending_target"].strip()
-
-        if len(reason) < 12:
-            flags.append(f"Позиция «{title}»: слишком кратко объяснено соответствие карты позиции.")
         if fit in {"tension", "unclear"}:
             label = "смысловое напряжение" if fit == "tension" else "неопределённость"
             flags.append(f"Позиция «{title}»: модель отметила {label}; требуется ручная проверка.")
@@ -287,36 +290,6 @@ def validate_position_alignment(positions: list[dict], facts: dict) -> list[str]
             flags.append(
                 f"Позиция «{title}»: поддерживающая прямая карта отмечена как прямое соответствие; "
                 "проверьте, объяснено ли, что именно создаёт огорчение."
-            )
-
-        if position_id == "what_ends":
-            if not ending_target:
-                flags.append(
-                    f"Позиция «{title}»: модель не назвала конкретное состояние или процесс, "
-                    "который заканчивается."
-                )
-            else:
-                target_roots = content_roots(ending_target)
-                interpretation_roots = content_roots(interpretation)
-                meaning_roots = content_roots(
-                    fact.get("meaning", "") + " " + " ".join(fact.get("keywords", []))
-                )
-                matched_roots = target_roots & interpretation_roots
-                minimum_matches = max(1, (len(target_roots) + 1) // 2)
-                if not target_roots or len(matched_roots) < minimum_matches:
-                    flags.append(
-                        f"Позиция «{title}»: заявленная цель завершения недостаточно "
-                        "отражена в самой интерпретации."
-                    )
-                supported_target_roots = target_roots & meaning_roots
-                if not target_roots or len(supported_target_roots) < minimum_matches:
-                    flags.append(
-                        f"Позиция «{title}»: названное завершение не подтверждается "
-                        "значением или ключевыми словами выпавшей карты."
-                    )
-        elif ending_target:
-            flags.append(
-                f"Позиция «{title}»: поле ending_target заполнено не для позиции «Что закончится?»."
             )
 
     return list(dict.fromkeys(flags))

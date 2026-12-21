@@ -1,0 +1,92 @@
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+from app.api import routes
+from app.core.states import RequestStatus
+from app.db import Job, TarotRequest, User
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Мне очень тяжело, не вижу, зачем всё это",
+        "Мне очень тяжело в последнее время, не вижу, зачем всё это. Что скажут карты?",
+    ],
+)
+def test_sensitive_question_is_held_for_personal_review_without_queuing_reading(
+    database, monkeypatch, question
+):
+    sent_to_client = []
+    sent_to_admin = []
+
+    async def notify_admin(*args, **kwargs):
+        sent_to_admin.append((args, kwargs))
+
+    async def send_client(telegram_id, text, **kwargs):
+        sent_to_client.append((telegram_id, text))
+
+    monkeypatch.setattr(
+        routes,
+        "get_settings",
+        lambda: SimpleNamespace(
+            invite_code="",
+            invite_only=False,
+            whitelist=set(),
+            admins=set(),
+            daily_request_limit=5,
+            default_deck="jane_austen",
+        ),
+    )
+    monkeypatch.setattr(routes, "notify_new_request", notify_admin)
+    monkeypatch.setattr(routes, "send_client_message", send_client)
+
+    with database() as db:
+        result = asyncio.run(
+            routes.create_request(
+                routes.NewRequest(question=question),
+                {"user": {"id": 123456, "first_name": "Тест", "username": None}},
+                db,
+            )
+        )
+        request = db.get(TarotRequest, result["id"])
+
+        assert result["requires_attention"] is True
+        assert request.status == RequestStatus.SENSITIVE_REVIEW.value
+        assert request.sensitive_flag is True
+        assert request.sensitive_reviewed is False
+        assert db.query(Job).count() == 0
+        assert sent_to_admin[0][1]["priority"] is True
+        assert "передано ведущему лично" in sent_to_client[0][1]
+
+
+def test_sensitive_request_requires_explicit_admin_review_before_cards(database, monkeypatch):
+    monkeypatch.setattr(routes, "require_admin", lambda _user: None)
+    with database() as db:
+        owner = User(telegram_id=987654, first_name="Тест")
+        db.add(owner)
+        db.flush()
+        request = TarotRequest(
+            user_id=owner.id,
+            question="Мне очень тяжело",
+            sensitive_flag=True,
+            sensitive_reviewed=False,
+            status=RequestStatus.SPREAD_READY.value,
+            spread_json={"positions": [{"n": 1, "title": "Ситуация", "meaning": "Сейчас"}]},
+        )
+        db.add(request)
+        db.flush()
+
+        with pytest.raises(HTTPException) as exc:
+            routes.save_cards(
+                request.id,
+                [routes.DrawInput(position_n=1, card_id="candles_01")],
+                {"user": {"id": 1}},
+                db,
+            )
+        assert exc.value.status_code == 409
+
+        routes.mark_sensitive_reviewed(request.id, {"user": {"id": 1}}, db)
+        assert request.sensitive_reviewed is True

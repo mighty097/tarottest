@@ -1,7 +1,9 @@
 import ipaddress
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field, model_validator
@@ -16,8 +18,9 @@ from app.db import AuditLog, Draw, Interpretation, Job, Setting, TarotRequest, U
 from app.services.catalog import available_decks, catalog
 from app.services.lab_run_log import append_lab_run
 from app.services.queue import claim, enqueue
+from app.services.reading_stats import build_edit_stats
 from app.services.validation import SpreadPosition
-from app.worker.engine import is_crisis
+from app.worker.engine import is_crisis, is_sensitive
 from bot.telegram import notify_admin_failure, notify_new_request, send_client_message
 
 router = APIRouter()
@@ -25,11 +28,50 @@ log = logging.getLogger(__name__)
 
 
 def _is_local_lab_request(request: Request) -> bool:
-    host = request.client.host if request.client else ""
+    client_host = request.client.host if request.client else ""
     try:
-        return ipaddress.ip_address(host).is_loopback
+        if not ipaddress.ip_address(client_host).is_loopback:
+            return False
     except ValueError:
         return False
+
+    if any(
+        header in request.headers
+        for header in (
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-real-ip",
+            "cf-connecting-ip",
+        )
+    ):
+        return False
+
+    def is_loopback_name(value: str | None) -> bool:
+        if not value:
+            return False
+        hostname = value.strip().lower()
+        if hostname.startswith("["):
+            hostname = hostname[1:].split("]", 1)[0]
+        else:
+            hostname = hostname.split(":", 1)[0]
+        if hostname == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(hostname).is_loopback
+        except ValueError:
+            return False
+
+    if not is_loopback_name(request.headers.get("host")):
+        return False
+    origin = request.headers.get("origin")
+    if origin and not is_loopback_name(urlsplit(origin).hostname):
+        return False
+    referer = request.headers.get("referer")
+    if referer and not is_loopback_name(urlsplit(referer).hostname):
+        return False
+    return True
 
 
 def lab_user(
@@ -60,6 +102,66 @@ def audit(
     db.add(AuditLog(request_id=request_id, actor_id=actor_id, action=action))
 
 
+def _interpretation_job_payload(
+    request: TarotRequest,
+    draws: Sequence[Draw],
+    db: Session,
+    *,
+    hint: str = "",
+) -> dict:
+    """Build the complete, privacy-bounded context required by the structured worker."""
+    settings = get_settings()
+    stored = db.get(Setting, "runtime")
+    configured = stored.value if stored else {}
+    spread = request.spread_json or {}
+    deck_id = request.deck or settings.default_deck
+    candidate_spread_id = spread.get("id") or spread.get("spread_id")
+    _, catalog_spreads, _ = catalog(deck_id)
+    known_spread_ids = {item["id"] for item in catalog_spreads}
+    if candidate_spread_id not in known_spread_ids | {
+        "what_will_happen_5",
+        "what_will_happen_day_6",
+    }:
+        candidate_spread_id = None
+
+    runtime_settings = {
+        "ollama_chat_model": configured.get("ollama_chat_model", settings.ollama_chat_model),
+        "temperature": configured.get("temperature", settings.structured_reading_temperature),
+        "max_interpretation_tokens": configured.get(
+            "max_interpretation_tokens", settings.max_interpretation_tokens
+        ),
+        "max_interpretation_chars": configured.get(
+            "max_interpretation_chars", settings.max_interpretation_chars
+        ),
+        "max_spread_positions": configured.get(
+            "max_spread_positions", settings.max_spread_positions
+        ),
+        "enable_reversals": configured.get("enable_reversals", settings.enable_reversals),
+        "signature": configured.get("signature", ""),
+    }
+    owner = db.get(User, request.user_id)
+    payload = {
+        "request_id": request.id,
+        "question": request.question.strip() or "Общая трактовка выбранного расклада.",
+        "first_name": owner.first_name if owner else "",
+        "deck": deck_id,
+        "spread_id": candidate_spread_id,
+        "spread_name": spread.get("name_ru") or spread.get("name") or "",
+        "spread": spread,
+        "clarifier": bool(spread.get("clarifier", False)),
+        "draws": [
+            {"position_n": item.position_n, "card_id": item.card_id, "reversed": item.reversed}
+            for item in draws
+        ],
+        "runtime_settings": runtime_settings,
+    }
+    if candidate_spread_id is None:
+        payload["positions"] = spread.get("positions", [])
+    if hint.strip():
+        payload["hint"] = hint.strip()
+    return payload
+
+
 class NewRequest(BaseModel):
     question: str = Field(default="", max_length=500)
     topic: Literal["отношения", "работа", "деньги", "самопознание", "другое"] | None = None
@@ -68,16 +170,21 @@ class NewRequest(BaseModel):
 
 
 class DrawInput(BaseModel):
-    position_n: int = Field(ge=1, le=10)
+    position_n: int = Field(ge=1, le=14)
     card_id: str
     reversed: bool = False
+
+
+class CardLineInput(BaseModel):
+    line: str = Field(min_length=1, max_length=4000)
 
 
 class LabReadingInput(BaseModel):
     question: str = Field(min_length=1, max_length=500)
     deck: str = Field(default="jane_austen", min_length=1, max_length=64)
-    draws: list[DrawInput] = Field(min_length=1, max_length=10)
+    draws: list[DrawInput] = Field(min_length=1, max_length=14)
     spread_id: str = Field(default="what_will_happen_5", min_length=1, max_length=64)
+    clarifier: bool = False
 
     @model_validator(mode="after")
     def sequential_unique_cards_for_selected_spread(self):
@@ -93,9 +200,13 @@ class LabReadingInput(BaseModel):
             spread = next((item for item in spreads if item["id"] == self.spread_id), None)
             if spread is None:
                 raise ValueError("Неизвестная схема расклада")
+            if not spread.get("selectable", True):
+                raise ValueError("Эта техника не является самостоятельным раскладом")
             expected = len(spread.get("positions", []))
-            if not 1 <= expected <= 10:
-                raise ValueError("Лаборатория поддерживает схемы от 1 до 10 карт")
+        if self.clarifier:
+            expected += 1
+        if not 1 <= expected <= 14:
+            raise ValueError("Поддерживаются расклады от 1 до 14 карт, включая уточнение")
         expected_positions = list(range(1, expected + 1))
         actual_positions = [item.position_n for item in self.draws]
         if len(self.draws) != expected or actual_positions != expected_positions:
@@ -116,12 +227,15 @@ class SpreadEdit(BaseModel):
     mode: str | None = None
     name_ru: str | None = None
     name: str | None = None
-    positions: list[SpreadPosition] = Field(min_length=1, max_length=10)
+    positions: list[SpreadPosition] = Field(min_length=1, max_length=14)
+    clarifier: bool = False
 
     @model_validator(mode="after")
     def positions_are_sequential(self):
         if [item.n for item in self.positions] != list(range(1, len(self.positions) + 1)):
             raise ValueError("Номера позиций должны идти подряд с единицы")
+        if self.clarifier and len(self.positions) >= 14:
+            raise ValueError("Уточняющая карта не помещается: максимум 14 карт всего")
         return self
 
 
@@ -136,10 +250,10 @@ class RegenerateInput(BaseModel):
 class RuntimeSettings(BaseModel):
     auto_send: bool = False
     ollama_chat_model: str = Field(default="qwen3.5:9b", min_length=1, max_length=100)
-    temperature: float = Field(default=0.7, ge=0, le=2)
+    temperature: float = Field(default=0.35, ge=0, le=2)
     max_interpretation_chars: int = Field(default=2500, ge=300, le=10000)
-    max_interpretation_tokens: int = Field(default=1600, ge=128, le=8192)
-    max_spread_positions: int = Field(default=10, ge=1, le=10)
+    max_interpretation_tokens: int = Field(default=3072, ge=128, le=8192)
+    max_spread_positions: int = Field(default=14, ge=1, le=14)
     enable_reversals: bool = False
     signature: str = Field(default="Расклад — повод для размышления, а не прогноз", max_length=200)
     default_deck: str = Field(default="jane_austen", min_length=1, max_length=64)
@@ -167,7 +281,18 @@ def get_catalog(deck: str = "jane_austen", user: dict = Depends(lab_user)):
         cards, spreads, _ = catalog(deck)
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(404, "Колода не найдена") from exc
-    return {"deck": deck, "cards": cards, "spreads": spreads}
+    from app.services.structured_reading import resolve_clarifier_position
+
+    clarifier = resolve_clarifier_position(1)
+    return {
+        "deck": deck,
+        "cards": cards,
+        "spreads": [item for item in spreads if item.get("selectable", True)],
+        "clarifier": {
+            "title": clarifier["title"],
+            "meaning": clarifier["meaning"],
+        },
+    }
 
 
 @router.post("/requests")
@@ -196,7 +321,9 @@ async def create_request(
         _, deck_spreads, _ = catalog(deck_id)
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(422, "Неизвестная колода") from exc
-    if body.spread_id and body.spread_id not in {s["id"] for s in deck_spreads}:
+    if body.spread_id and body.spread_id not in {
+        s["id"] for s in deck_spreads if s.get("selectable", True)
+    }:
         raise HTTPException(422, "Неизвестный расклад")
     since = datetime.now(UTC) - timedelta(days=1)
     existing = db.scalar(select(User).where(User.telegram_id == tg["id"]))
@@ -232,6 +359,7 @@ async def create_request(
     if duplicate:
         return {"id": duplicate.id, "status": duplicate.status, "duplicate": True}
     crisis = is_crisis(body.question)
+    sensitive = is_sensitive(body.question)
     request = TarotRequest(
         user_id=existing.id,
         question=body.question.strip(),
@@ -239,13 +367,18 @@ async def create_request(
         deck=deck_id,
         mode="existing" if body.spread_id else "custom",
         crisis_flag=crisis,
+        sensitive_flag=sensitive,
     )
     db.add(request)
     db.flush()
     audit(db, "request_created", request.id, tg["id"])
-    if crisis:
-        request.status = transition(request.status, RequestStatus.REJECTED).value
-        request.failure_reason = "Требует внимания администратора: кризисная формулировка"
+    if sensitive:
+        request.status = transition(request.status, RequestStatus.SENSITIVE_REVIEW).value
+        request.failure_reason = (
+            "Вопрос требует личного рассмотрения ведущим; автоматическая трактовка отключена."
+        )
+        if body.spread_id:
+            request.spread_json = next(s for s in deck_spreads if s["id"] == body.spread_id)
     elif body.spread_id:
         spread = next(s for s in catalog(deck_id)[1] if s["id"] == body.spread_id)
         request.spread_json = spread
@@ -268,10 +401,23 @@ async def create_request(
     spread_title = (
         next((item["name_ru"] for item in deck_spreads if item["id"] == body.spread_id), "")
         if body.spread_id
-        else ("Требует внимания администратора" if crisis else "Новая схема")
+        else ("Требует личного внимания ведущего" if sensitive else "Новая схема")
     )
-    await notify_new_request(request_id, tg.get("first_name", ""), body.question, spread_title)
-    if not crisis:
+    await notify_new_request(
+        request_id, tg.get("first_name", ""), body.question, spread_title, priority=sensitive
+    )
+    if sensitive:
+        try:
+            await send_client_message(
+                tg["id"],
+                "Спасибо, что рассказали об этом. Я не буду автоматически делать расклад по "
+                "такому вопросу. Ваше сообщение передано ведущему лично; он сможет прочитать "
+                "его и ответить вам сам. Если сейчас есть непосредственная опасность, "
+                "обратитесь в местную экстренную службу или к человеку, которому доверяете.",
+            )
+        except Exception:
+            log.exception("Could not send sensitive-request confirmation for %s", request_id)
+    else:
         try:
             await send_client_message(
                 tg["id"],
@@ -280,7 +426,7 @@ async def create_request(
             )
         except Exception:
             log.exception("Could not send request confirmation for %s", request_id)
-    return {"id": request_id, "status": status, "requires_attention": crisis}
+    return {"id": request_id, "status": status, "requires_attention": sensitive}
 
 
 @router.get("/requests")
@@ -341,7 +487,9 @@ def forget_me(user: dict = Depends(current_user), db: Session = Depends(get_db))
 @router.get("/admin/requests")
 def admin_requests(user: dict = Depends(current_user), db: Session = Depends(get_db)):
     require_admin(user)
-    rows = db.scalars(select(TarotRequest).order_by(TarotRequest.id.desc())).all()
+    rows = db.scalars(
+        select(TarotRequest).order_by(TarotRequest.sensitive_flag.desc(), TarotRequest.id.desc())
+    ).all()
     result = []
     for request in rows:
         owner = db.get(User, request.user_id)
@@ -353,6 +501,8 @@ def admin_requests(user: dict = Depends(current_user), db: Session = Depends(get
                 "client_name": owner.first_name if owner else "",
                 "spread": request.spread_json,
                 "failure_reason": request.failure_reason,
+                "sensitive_flag": request.sensitive_flag,
+                "sensitive_reviewed": request.sensitive_reviewed,
             }
         )
     return result
@@ -369,7 +519,10 @@ def approve_spread(
     request = db.get(TarotRequest, request_id)
     if not request:
         raise HTTPException(404, "Заявка не найдена")
-    if request.status == RequestStatus.SPREAD_PENDING.value:
+    if request.status in {
+        RequestStatus.SPREAD_PENDING.value,
+        RequestStatus.SENSITIVE_REVIEW.value,
+    }:
         request.status = transition(request.status, RequestStatus.SPREAD_READY).value
     elif request.status != RequestStatus.SPREAD_READY.value:
         raise HTTPException(409, "Схему нельзя утвердить в текущем статусе")
@@ -383,6 +536,24 @@ def approve_spread(
     return {"id": request.id, "status": request.status}
 
 
+@router.post("/admin/requests/{request_id}/sensitive-review")
+def mark_sensitive_reviewed(
+    request_id: int,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request:
+        raise HTTPException(404, "Заявка не найдена")
+    if not request.sensitive_flag:
+        raise HTTPException(409, "Заявка не помечена как требующая личного внимания")
+    request.sensitive_reviewed = True
+    audit(db, "sensitive_question_reviewed", request.id, user["user"]["id"])
+    db.commit()
+    return {"id": request.id, "sensitive_reviewed": True}
+
+
 @router.put("/admin/requests/{request_id}/cards")
 def save_cards(
     request_id: int,
@@ -394,9 +565,13 @@ def save_cards(
     request = db.get(TarotRequest, request_id)
     if not request or not request.spread_json:
         raise HTTPException(404, "Заявка или схема не найдена")
+    if request.sensitive_flag and not request.sensitive_reviewed:
+        raise HTTPException(409, "Сначала лично прочитайте вопрос и отметьте ручную проверку")
     if request.status != RequestStatus.SPREAD_READY.value:
         raise HTTPException(409, "Сначала утвердите схему")
-    expected_positions = len(request.spread_json["positions"])
+    expected_positions = len(request.spread_json["positions"]) + int(
+        bool(request.spread_json.get("clarifier"))
+    )
     if len(draws) != expected_positions or sorted(d.position_n for d in draws) != list(
         range(1, expected_positions + 1)
     ):
@@ -427,6 +602,30 @@ def save_cards(
     return {"id": request_id, "status": request.status}
 
 
+@router.post("/admin/requests/{request_id}/cards/parse")
+def parse_cards_from_line(
+    request_id: int,
+    body: CardLineInput,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request or not request.spread_json:
+        raise HTTPException(404, "Заявка или схема не найдена")
+    if request.sensitive_flag and not request.sensitive_reviewed:
+        raise HTTPException(409, "Сначала лично прочитайте вопрос и отметьте ручную проверку")
+    expected = len(request.spread_json.get("positions", [])) + int(
+        bool(request.spread_json.get("clarifier"))
+    )
+    if expected < 1:
+        raise HTTPException(409, "Сначала утвердите позиции расклада")
+    cards, _, _ = catalog(request.deck)
+    from app.services.card_line_parser import parse_card_line
+
+    return parse_card_line(body.line, cards, expected)
+
+
 @router.post("/admin/requests/{request_id}/interpret")
 def start_interpretation(
     request_id: int, user: dict = Depends(current_user), db: Session = Depends(get_db)
@@ -435,6 +634,10 @@ def start_interpretation(
     request = db.get(TarotRequest, request_id)
     if not request:
         raise HTTPException(404, "Заявка не найдена")
+    if not request.spread_json:
+        raise HTTPException(409, "Сначала утвердите схему расклада")
+    if request.sensitive_flag and not request.sensitive_reviewed:
+        raise HTTPException(409, "Сначала лично прочитайте вопрос и отметьте ручную проверку")
     request.status = transition(request.status, RequestStatus.INTERPRETING).value
     draws = db.scalars(
         select(Draw).where(Draw.request_id == request_id).order_by(Draw.position_n)
@@ -444,13 +647,7 @@ def start_interpretation(
     enqueue(
         db,
         "interpret",
-        {
-            "request_id": request_id,
-            "draws": [
-                {"position_n": d.position_n, "card_id": d.card_id, "reversed": d.reversed}
-                for d in draws
-            ],
-        },
+        _interpretation_job_payload(request, draws, db),
     )
     audit(db, "interpretation_started", request_id, user["user"]["id"])
     db.commit()
@@ -468,11 +665,20 @@ def regenerate_interpretation(
     request = db.get(TarotRequest, request_id)
     if not request:
         raise HTTPException(404, "Заявка не найдена")
+    if not request.spread_json:
+        raise HTTPException(409, "Сначала утвердите схему расклада")
+    if request.sensitive_flag and not request.sensitive_reviewed:
+        raise HTTPException(409, "Сначала лично прочитайте вопрос и отметьте ручную проверку")
+    draws = db.scalars(
+        select(Draw).where(Draw.request_id == request_id).order_by(Draw.position_n)
+    ).all()
+    if not draws:
+        raise HTTPException(422, "Сначала внесите карты")
     request.status = transition(request.status, RequestStatus.INTERPRETING).value
     enqueue(
         db,
         "interpret",
-        {"request_id": request_id, "hint": body.hint.strip()},
+        _interpretation_job_payload(request, draws, db, hint=body.hint),
     )
     audit(db, "interpretation_regenerated", request_id, user["user"]["id"])
     db.commit()
@@ -491,7 +697,28 @@ def get_interpretation(
     )
     if not item:
         raise HTTPException(404, "Черновик пока не готов")
-    return {"id": item.id, "version": item.version, "text": item.text, "flags": item.flags}
+    return {
+        "id": item.id,
+        "version": item.version,
+        "text": item.text,
+        "flags": item.flags,
+        "flag_details": item.flag_details or [],
+    }
+
+
+@router.get("/admin/stats/edits")
+def get_edit_statistics(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_admin(user)
+    items = db.scalars(
+        select(Interpretation)
+        .where(Interpretation.status == "sent", Interpretation.edit_stats.is_not(None))
+        .order_by(Interpretation.id.desc())
+    ).all()
+    result_items = []
+    for item in items:
+        stats = item.edit_stats or {}
+        result_items.append({"request_id": item.request_id, "version": item.version, **stats})
+    return {"items": result_items}
 
 
 @router.put("/admin/requests/{request_id}/draft")
@@ -515,9 +742,15 @@ def update_draft(
         if runtime
         else get_settings().max_interpretation_chars
     )
-    if len(body.text) > max_chars:
-        raise HTTPException(422, f"Черновик превышает лимит {max_chars} символов")
+    previous_text = item.text
     item.text = body.text
+    item.telegram_html = None
+    from app.services.reading_facts_reference import validate_manual_text
+
+    item.flag_details = validate_manual_text(
+        body.text, max_chars, item.flag_details or [], previous_text=previous_text
+    )
+    item.flags = [flag["message"] for flag in item.flag_details]
     audit(db, "draft_updated", request_id, user["user"]["id"])
     db.commit()
     return {"saved": True}
@@ -541,8 +774,12 @@ async def send_interpretation(
     owner = db.get(User, request.user_id)
     if not item or not owner:
         raise HTTPException(404, "Черновик или клиент не найден")
+    if any(flag.get("severity") == "blocker" for flag in item.flag_details or []):
+        raise HTTPException(
+            409, "Сначала исправьте блокирующие замечания или перегенерируйте черновик"
+        )
     try:
-        await send_client_message(owner.telegram_id, item.text)
+        await send_client_message(owner.telegram_id, item.text, html_chunks=item.telegram_html)
     except Exception as exc:
         request.failure_reason = (
             "Не удалось отправить сообщение: пользователь мог заблокировать бота"
@@ -551,6 +788,7 @@ async def send_interpretation(
         db.commit()
         await notify_admin_failure(request_id, request.failure_reason)
         raise HTTPException(502, "Telegram не принял сообщение") from exc
+    item.edit_stats = build_edit_stats(item.generated_text or item.text, item.text)
     item.status = "sent"
     request.status = transition(request.status, RequestStatus.SENT).value
     audit(db, "interpretation_sent", request_id, user["user"]["id"])
@@ -601,14 +839,14 @@ def get_admin_settings(user: dict = Depends(current_user), db: Session = Depends
     defaults = RuntimeSettings(
         auto_send=get_settings().auto_send,
         ollama_chat_model=get_settings().ollama_chat_model,
-        temperature=get_settings().temperature,
+        temperature=get_settings().structured_reading_temperature,
         max_interpretation_chars=get_settings().max_interpretation_chars,
         max_interpretation_tokens=get_settings().max_interpretation_tokens,
         max_spread_positions=get_settings().max_spread_positions,
         enable_reversals=get_settings().enable_reversals,
         default_deck=get_settings().default_deck,
     )
-    return stored.value if stored else defaults.model_dump()
+    return {**(stored.value if stored else defaults.model_dump()), "auto_send": False}
 
 
 @router.put("/admin/settings")
@@ -618,6 +856,7 @@ def update_admin_settings(
     db: Session = Depends(get_db),
 ):
     require_admin(user)
+    body.auto_send = False
     stored = db.get(Setting, "runtime")
     try:
         catalog(body.default_deck)
@@ -668,6 +907,7 @@ def run_reading_lab(
         "deck": body.deck,
         "spread_id": body.spread_id,
         "draws": [item.model_dump() for item in body.draws],
+        "clarifier": body.clarifier,
         "runtime_settings": runtime,
     }
     try:
@@ -712,13 +952,25 @@ def next_job(db: Session = Depends(get_db)):
             if request
             else []
         )
-        positions = (request.spread_json or {}).get("positions", []) if request else []
+        positions = list((request.spread_json or {}).get("positions", [])) if request else []
+        clarifier = bool((request.spread_json or {}).get("clarifier")) if request else False
+        if clarifier:
+            from app.services.structured_reading import resolve_clarifier_position
+
+            positions.append(resolve_clarifier_position(len(positions) + 1))
         payload.update(
             {
                 "question": request.question if request else "",
                 "first_name": owner.first_name if owner else "",
                 "deck": request.deck if request else "jane_austen",
                 "spread": request.spread_json if request else {},
+                "spread_id": (
+                    (request.spread_json or {}).get("id")
+                    or (request.spread_json or {}).get("spread_id")
+                )
+                if request
+                else None,
+                "clarifier": clarifier,
                 "positions": positions,
                 "draws": [
                     {
@@ -778,20 +1030,28 @@ async def complete_job(job_id: int, body: CompleteJob, db: Session = Depends(get
                     request_id=request.id,
                     version=version,
                     text=body.result["text"],
+                    generated_text=body.result["text"],
                     model=body.result.get("model", "mock"),
+                    pipeline=body.result.get("pipeline", "legacy"),
+                    structured=body.result.get("structured"),
+                    facts=body.result.get("facts"),
+                    metrics=body.result.get("metrics"),
+                    telegram_html=body.result.get("telegram_html"),
+                    flag_details=body.result.get("flag_details", []),
                     flags=body.result.get("flags", []),
                 )
             )
             request.status = transition(request.status, RequestStatus.DRAFT_READY).value
     db.commit()
-    runtime = db.get(Setting, "runtime")
-    auto_send = runtime.value.get("auto_send", False) if runtime else get_settings().auto_send
+    # Delivery is deliberately manual while the structured pipeline is under evaluation.
+    auto_send = False
     if body.error and job.status == "failed" and request:
         await notify_admin_failure(request.id, request.failure_reason or "Ошибка фоновой задачи")
     if (
         not body.error
         and job.type == "interpret"
         and request
+        and not request.sensitive_flag
         and auto_send
         and not body.result.get("flags")
     ):
@@ -803,7 +1063,10 @@ async def complete_job(job_id: int, body: CompleteJob, db: Session = Depends(get
         owner = db.get(User, request.user_id)
         if item and owner:
             try:
-                await send_client_message(owner.telegram_id, item.text)
+                await send_client_message(
+                    owner.telegram_id, item.text, html_chunks=item.telegram_html
+                )
+                item.edit_stats = build_edit_stats(item.generated_text or item.text, item.text)
                 item.status = "sent"
                 request.status = transition(request.status, RequestStatus.SENT).value
                 db.commit()

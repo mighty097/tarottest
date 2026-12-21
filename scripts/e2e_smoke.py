@@ -19,7 +19,8 @@ os.environ.update(
         "ADMIN_IDS": "42",
         "WORKER_TOKEN": "smoke-worker-token",
         "MOCK_LLM": "1",
-        "DATABASE_URL": "sqlite:///./data/tarot.sqlite3",
+        # The global engine is intentionally in-memory; the workflow below uses its own temp DB.
+        "DATABASE_URL": "sqlite:///:memory:",
     }
 )
 
@@ -65,11 +66,17 @@ def main() -> None:
     sent: list[tuple[int, str]] = []
     notifications: list[tuple[int, str]] = []
 
-    async def no_admin_notification(request_id: int, first_name: str, question: str, title: str):
+    async def no_admin_notification(
+        request_id: int,
+        first_name: str,
+        question: str,
+        title: str,
+        priority: bool = False,
+    ):
         notifications.append((request_id, title))
 
-    async def capture_send(user_id: int, message: str):
-        sent.append((user_id, message))
+    async def capture_send(user_id: int, message: str, *, html_chunks: list[str] | None = None):
+        sent.append((user_id, "\n\n".join(html_chunks) if html_chunks else message))
 
     routes.notify_new_request = no_admin_notification
     routes.send_client_message = capture_send
@@ -188,7 +195,9 @@ def main() -> None:
             )
             assert crisis.status_code == 200, crisis.text
             assert crisis.json()["requires_attention"] is True
-            assert crisis.json()["status"] == "rejected"
+            assert crisis.json()["status"] == "sensitive_review"
+            assert "передано ведущему лично" in sent[-1][1]
+            assert client.get("/api/worker/jobs", headers=worker_headers).json() is None
             deleted = client.delete("/api/me", headers=client_headers)
             assert deleted.status_code == 200, deleted.text
             assert client.get("/api/requests", headers=client_headers).json() == []

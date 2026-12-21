@@ -4,7 +4,7 @@ import logging
 import httpx
 
 from app.core.config import get_settings
-from app.worker.engine import interpret, propose_spread
+from app.worker.engine import interpret_result, propose_spread
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tarot-worker")
@@ -36,8 +36,7 @@ async def run() -> None:
                         )
                         result = {"spread": spread, "flags": flags}
                     elif job["type"] == "interpret":
-                        text, model, flags = interpret(payload, settings.mock_llm)
-                        result = {"text": text, "model": model, "flags": flags}
+                        result = interpret_result(payload, settings.mock_llm)
                     else:
                         raise ValueError(f"Unknown job type: {job['type']}")
                     completed = await client.post(

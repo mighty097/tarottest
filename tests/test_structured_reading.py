@@ -9,6 +9,7 @@ from app.api.routes import LabReadingInput, lab_available, lab_user
 from app.services.catalog import catalog
 from app.services.lab_run_log import append_lab_run
 from app.services.ollama import OllamaClient
+from app.services.reading_facts_reference import validate_manual_text
 from app.services.reading_validation import validate_position_alignment, validate_synthesis_claims
 from app.services.structured_reading import (
     WHAT_WILL_HAPPEN_DAY_POSITIONS,
@@ -19,6 +20,7 @@ from app.services.structured_reading import (
     build_reading_facts,
     interpret_structured_reading,
     reconcile_ending_targets,
+    render_reading,
     resolve_spread_positions,
     sanitize_reading_prose,
 )
@@ -32,6 +34,39 @@ def sample_draws():
             start=1,
         )
     ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Расклад показывает путь от ожиданий к ясности.",
+        "Расклад показывает переход от радостного прошлого через одиночество к устойчивости.",
+        "Отдельно заметна тема перехода от тревоги к здравомыслию.",
+        "Затем произойдёт переход к конструктивному сотрудничеству.",
+        "Смена работы может стать шагом к стабильности.",
+        "Выход из сложностей лежит через терпение.",
+        "Это открывает путь к стабильности через осознанный труд.",
+        "Обретение стабильной опоры через развитие мастерства.",
+        (
+            "Отдельно заметна тема, за которой следует прояснение ситуации; "
+            "в итоге акцент смещается на работу."
+        ),
+        "Ключ к успеху — забота о ресурсах.",
+        "Мягкое лидерство — ключевой ресурс для выхода из трудной ситуации.",
+        "Это поможет построить устойчивость, чтобы получить результат.",
+    ],
+)
+def test_synthesis_validator_catches_narrative_causality(text):
+    assert validate_synthesis_claims(text)
+
+
+def test_synthesis_validator_allows_neutral_theme_comparison():
+    assert (
+        validate_synthesis_claims(
+            "В раскладе рядом стоят тема доверия и практический вопрос ресурсов."
+        )
+        == []
+    )
 
 
 def test_lab_run_log_appends_complete_private_jsonl_record(tmp_path, monkeypatch):
@@ -106,7 +141,7 @@ def test_six_card_day_spread_builds_exact_positions_and_reversed_meaning():
     assert facts["counts"]["strong_repeated_number_motifs"] == {}
 
 
-def test_position_alignment_surfaces_positive_card_conflict_and_missing_ending_target():
+def test_position_alignment_surfaces_positive_card_conflict_and_model_tension():
     draws = [
         {"position_n": 1, "card_id": "quills_09", "reversed": False},
         {"position_n": 2, "card_id": "coins_lord", "reversed": False},
@@ -129,23 +164,6 @@ def test_position_alignment_surfaces_positive_card_conflict_and_missing_ending_t
 
     flags = validate_position_alignment(answers, facts)
     assert any("поддерживающая прямая карта" in flag for flag in flags)
-    assert any("не назвала конкретное состояние" in flag for flag in flags)
-
-    ending = answers[5]
-    ending["ending_target"] = "неустойчивый старт или упущенная возможность"
-    ending["interpretation"] = (
-        "Завершается неустойчивый фундамент; упущенный шанс больше не рассматривается."
-    )
-    flags = validate_position_alignment(answers, facts)
-    assert not any("Что закончится?" in flag for flag in flags)
-
-    ending["ending_target"] = "попытка быстрого получения выгоды"
-    ending["interpretation"] = (
-        "Завершается попытка быстрого получения выгоды; конкретные обстоятельства неизвестны."
-    )
-    flags = validate_position_alignment(answers, facts)
-    assert any("не подтверждается значением" in flag for flag in flags)
-
     answers[2]["position_fit"] = "tension"
     flags = validate_position_alignment(answers, facts)
     assert any("смысловое напряжение" in flag for flag in flags)
@@ -232,7 +250,7 @@ def test_position_focus_adds_specific_rules_for_obstacle_and_yes_no_positions():
     assert "полю yes_no" in single_yes_no
 
 
-def test_response_schema_requires_empty_ending_target_outside_ending_position():
+def test_response_schema_requests_only_compact_position_fit_self_audit():
     day_draws = [
         {"position_n": index, "card_id": card_id, "reversed": False}
         for index, card_id in enumerate(
@@ -243,30 +261,21 @@ def test_response_schema_requires_empty_ending_target_outside_ending_position():
     facts = build_reading_facts(day_draws, positions=WHAT_WILL_HAPPEN_DAY_POSITIONS)
     schema = _response_schema(facts)
     item_schemas = schema["properties"]["positions"]["items"]["oneOf"]
-    target_schemas = {
-        item["properties"]["position_id"]["enum"][0]: item["properties"]["ending_target"]
-        for item in item_schemas
-    }
     for fact, item in zip(facts["positions"], item_schemas, strict=True):
         assert item["properties"]["card_id"]["enum"] == [fact["card_id"]]
         assert item["properties"]["orientation"]["enum"] == [fact["orientation"]]
-    assert target_schemas["what_ends"] == {"type": "string", "maxLength": 120}
-    assert all(
-        value == {"type": "string", "enum": [""]}
-        for key, value in target_schemas.items()
-        if key != "what_ends"
-    )
+        assert item["properties"]["position_fit"]["enum"] == ["fit", "tension", "unclear"]
+        assert "position_reason" not in item["properties"]
+        assert "ending_target" not in item["properties"]
+    assert "uncertainties" not in schema["properties"]
 
     other_facts = build_reading_facts(sample_draws())
     other_schema = _response_schema(other_facts)
     other_item_schemas = other_schema["properties"]["positions"]["items"]["oneOf"]
-    assert all(
-        item["properties"]["ending_target"] == {"type": "string", "enum": [""]}
-        for item in other_item_schemas
-    )
+    assert all("ending_target" not in item["properties"] for item in other_item_schemas)
 
 
-def test_pydantic_enforces_ending_target_only_for_ending_position():
+def test_pydantic_defaults_legacy_self_audit_fields_without_requesting_them():
     base = {
         "positions": [
             {
@@ -275,31 +284,166 @@ def test_pydantic_enforces_ending_target_only_for_ending_position():
                 "orientation": "upright",
                 "interpretation": "Ситуация требует внимания.",
                 "position_fit": "fit",
-                "position_reason": "Значение прямо отвечает позиции.",
-                "ending_target": "упущенный шанс",
             }
         ],
         "synthesis": "Есть несколько важных тем.",
         "advice": "Сопоставьте факты.",
+    }
+    reading = StructuredReading.model_validate(base)
+    assert reading.positions[0].position_reason == ""
+    assert reading.positions[0].ending_target == ""
+    assert reading.uncertainties == []
+
+
+def test_field_budgets_come_from_v2_rules_and_do_not_scale_with_spread_size():
+    budgets = _field_budgets()
+    assert budgets["interpretation_schema"] == 350
+    assert budgets["synthesis_schema"] == 600
+    assert budgets["advice_schema"] == 350
+    assert budgets["interpretation_target"] < budgets["interpretation_schema"]
+    assert budgets["synthesis_target"] < budgets["synthesis_schema"]
+    assert budgets["advice_target"] < budgets["advice_schema"]
+
+
+def test_fourteen_card_spread_with_clarifier_is_supported():
+    spread = resolve_spread_positions("year_12", "jane_austen", clarifier=True)
+    assert len(spread) == 14
+    assert spread[-1]["title"] == "Уточнение"
+    cards = catalog()[0]
+    draws = [
+        {"position_n": index, "card_id": cards[index - 1]["id"], "reversed": False}
+        for index in range(1, 15)
+    ]
+    request = LabReadingInput(
+        question="Проверка 14 карт",
+        spread_id="year_12",
+        clarifier=True,
+        draws=draws,
+    )
+    assert len(request.draws) == 14
+
+
+def test_renderer_escapes_dynamic_html_and_includes_art_background_and_signature():
+    reading = StructuredReading.model_validate(
+        {
+            "positions": [
+                {
+                    "position_id": "position_1",
+                    "card_id": "candles_01",
+                    "orientation": "upright",
+                    "interpretation": "Смысл <важен> и не должен ломать HTML.",
+                    "position_fit": "fit",
+                    "position_reason": "Значение прямо отвечает позиции.",
+                    "ending_target": "",
+                }
+            ],
+            "synthesis": "Вывод & наблюдение.",
+            "advice": "Совет без <тегов>.",
+            "uncertainties": [],
+        }
+    )
+    facts = {
+        "spread_title": "Расклад <A&B>",
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_n": 1,
+                "position_title": "Ситуация <сейчас>",
+                "card_name": "Туз & Подсвечники",
+                "orientation": "upright",
+                "art_line": "На карте <дом> & сад.",
+            }
+        ],
+        "background": ["Фон & контекст."],
+    }
+
+    plain, chunks = render_reading(reading, facts, user_name="A&B", signature="Подпись <ok>")
+
+    html = "\n".join(chunks)
+    assert "На карте <дом> & сад." in plain
+    assert "Фон & контекст." in plain
+    assert "<b>Расклад &lt;A&amp;B&gt;</b>" in html
+    assert "Туз &amp; Подсвечники" in html
+    assert "&lt;важен&gt;" in html
+    assert "На карте &lt;дом&gt; &amp; сад." in html
+    assert "Подпись &lt;ok&gt;" in html
+    assert "<script>" not in html
+
+
+def test_structured_flags_separate_blockers_from_story_information(monkeypatch):
+    draws = [
+        {"position_n": index, "card_id": card_id, "reversed": False}
+        for index, card_id in enumerate(
+            ["teacups_lady", "candles_03", "coins_lord", "quills_09", "coins_01"],
+            start=1,
+        )
+    ]
+    response = {
+        "positions": [
+            {
+                "position_id": position["id"],
+                "card_id": draw["card_id"],
+                "orientation": "upright",
+                "interpretation": (
+                    "Дарси появляется в этой трактовке без основания."
+                    if position["n"] == 1
+                    else "Карта показывает отдельный аспект вопроса."
+                ),
+                "position_fit": "fit",
+                "position_reason": "Значение карты отвечает смыслу этой позиции.",
+                "ending_target": "",
+            }
+            for position, draw in zip(WHAT_WILL_HAPPEN_POSITIONS, draws, strict=True)
+        ],
+        "synthesis": "В раскладе соседствуют несколько тем.",
+        "advice": "Сопоставьте факты перед следующим шагом.",
         "uncertainties": [],
     }
-    with pytest.raises(ValueError, match="только для позиции what_ends"):
-        StructuredReading.model_validate(base)
+    calls = []
 
-    base["positions"][0]["position_id"] = "what_ends"
-    base["positions"][0]["ending_target"] = ""
-    with pytest.raises(ValueError, match="требуется ending_target"):
-        StructuredReading.model_validate(base)
+    def fake_chat(self, messages, *, schema=None):
+        calls.append(schema)
+        if len(calls) == 1:
+            return json.dumps(response, ensure_ascii=False)
+        key = schema["required"][0]
+        return json.dumps({key: response["positions"][0]["interpretation"]}, ensure_ascii=False)
+
+    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
+    result = interpret_structured_reading(
+        {"question": "Как разобраться?", "draws": draws, "deck": "jane_austen"}
+    )
+
+    severities = {flag["severity"] for flag in result["flag_details"]}
+    assert "blocker" in severities
+    assert "info" in severities
+    assert any(flag["code"] == "unsupported_name" for flag in result["flag_details"])
+    assert any(flag["code"] == "story_evidence_missing" for flag in result["flag_details"])
+    assert any("Дарси" in flag for flag in result["flags"])
 
 
-def test_field_budgets_leave_schema_headroom_and_scale_with_spread_size():
-    short = _field_budgets(3, 2500)
-    long = _field_budgets(10, 2500)
-    assert short["interpretation_target"] > long["interpretation_target"]
-    assert short["interpretation_schema"] > short["interpretation_target"]
-    assert long["interpretation_schema"] > long["interpretation_target"]
-    assert long["synthesis_schema"] > long["synthesis_target"]
-    assert long["advice_schema"] > long["advice_target"]
+def test_manual_text_validation_clears_only_corrected_blockers():
+    previous = [
+        {
+            "severity": "blocker",
+            "code": "unsupported_name",
+            "where": "position_1",
+            "detail": "Дарси",
+            "message": "В тексте упомянуто имя Дарси.",
+        },
+        {
+            "severity": "info",
+            "code": "story_evidence_missing",
+            "where": "story_layer",
+            "detail": "нет записи",
+            "message": "Нет отдельной записи первичного текста.",
+        },
+    ]
+
+    corrected = validate_manual_text("Здесь нет неподтверждённых имён.", 2500, previous, "Дарси.")
+    still_bad = validate_manual_text("Дарси всё же упомянут.", 2500, previous, "Дарси.")
+
+    assert [flag["code"] for flag in corrected] == ["story_evidence_missing"]
+    assert any(flag["code"] == "unsupported_name" for flag in still_bad)
 
 
 def test_structured_reading_allows_headroom_above_prompt_targets():
@@ -403,8 +547,8 @@ def test_pipeline_regenerates_fields_that_reach_schema_length_caps(monkeypatch):
             }
             for position, draw in zip(WHAT_WILL_HAPPEN_POSITIONS, draws, strict=True)
         ],
-        "synthesis": "С" * 348,
-        "advice": "А" * 195,
+        "synthesis": "С" * 600,
+        "advice": "А" * 350,
         "uncertainties": [],
     }
     calls = []
@@ -434,15 +578,62 @@ def test_pipeline_regenerates_fields_that_reach_schema_length_caps(monkeypatch):
     assert not any("оборванный фрагмент" in flag for flag in result["flags"])
 
 
-def test_catalog_spreads_outside_one_to_ten_positions_are_rejected():
-    with pytest.raises(ValueError, match="от 1 до 10"):
-        resolve_spread_positions("year_12", "jane_austen")
-    with pytest.raises(ValueError, match="от 1 до 10"):
+def test_v2_catalog_accepts_twelve_positions_and_rejects_non_selectable_technique():
+    assert len(resolve_spread_positions("year_12", "jane_austen")) == 13
+    with pytest.raises(ValueError, match="Неизвестная или недоступная"):
+        resolve_spread_positions("austen_card_connections", "jane_austen")
+    with pytest.raises(ValueError):
         LabReadingInput(
             question="Проверка неподдерживаемой схемы",
             spread_id="austen_card_connections",
             draws=[{"position_n": 1, "card_id": "candles_01"}],
         )
+
+
+def test_writer_receives_v2_model_context_and_background_but_no_counters(monkeypatch):
+    draws = [
+        {"position_n": index, "card_id": card_id, "reversed": False}
+        for index, card_id in enumerate(
+            ["candles_03", "coins_03", "quills_03", "candles_04", "coins_05"], start=1
+        )
+    ]
+    response = {
+        "positions": [
+            {
+                "position_id": position["id"],
+                "card_id": draw["card_id"],
+                "orientation": "upright",
+                "interpretation": "Карта показывает отдельный аспект ситуации.",
+                "position_fit": "fit",
+                "position_reason": "Значение карты отвечает смыслу этой позиции.",
+                "ending_target": "",
+            }
+            for position, draw in zip(WHAT_WILL_HAPPEN_POSITIONS, draws, strict=True)
+        ],
+        "synthesis": "В раскладе соседствуют несколько направлений внимания.",
+        "advice": "Сопоставьте факты и выберите один небольшой шаг.",
+        "uncertainties": [],
+    }
+    captured = {}
+
+    def fake_chat(self, messages, *, schema=None):
+        captured["system"] = messages[0]["content"]
+        captured["user"] = messages[1]["content"]
+        return json.dumps(response, ensure_ascii=False)
+
+    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
+    result = interpret_structured_reading(
+        {"question": "Как разобраться?", "draws": draws, "deck": "jane_austen"}
+    )
+
+    assert result["facts"]["background"]
+    assert "model_context" not in captured["system"]
+    assert "Ключевые слова" in captured["user"]
+    assert "Фон расклада" in captured["user"]
+    assert '"counts"' not in captured["user"]
+    assert '"suits"' not in captured["user"]
+    assert '"pip_numbers"' not in captured["user"]
+    assert '"ranks"' not in captured["user"]
 
 
 def test_structured_pipeline_interprets_catalog_spread(monkeypatch):
@@ -492,6 +683,60 @@ def test_structured_pipeline_interprets_catalog_spread(monkeypatch):
     assert result["facts"]["positions"][1]["orientation"] == "reversed"
 
 
+def test_custom_spread_can_append_v2_clarifier_position(monkeypatch):
+    positions = [
+        {"n": 1, "title": "Основная тема", "meaning": "Что происходит"},
+        {"n": 2, "title": "Ресурс", "meaning": "Что помогает"},
+    ]
+    draws = [
+        {"position_n": 1, "card_id": "candles_01", "reversed": False},
+        {"position_n": 2, "card_id": "coins_02", "reversed": True},
+        {"position_n": 3, "card_id": "teacups_03", "reversed": False},
+    ]
+    response = {
+        "positions": [
+            {
+                "position_id": position_id,
+                "card_id": draw["card_id"],
+                "orientation": "reversed" if draw["reversed"] else "upright",
+                "interpretation": "Карта раскрывает самостоятельную сторону вопроса.",
+                "position_fit": "fit",
+            }
+            for position_id, draw in zip(
+                ("position_1", "position_2", "clarifier"), draws, strict=True
+            )
+        ],
+        "synthesis": "Три позиции дополняют общую картину.",
+        "advice": "Сопоставьте значения карт.",
+    }
+
+    def fake_chat(self, messages, *, schema=None):
+        assert schema["properties"]["positions"]["maxItems"] == 3
+        assert schema["properties"]["positions"]["items"]["oneOf"][2]["properties"]["position_id"][
+            "enum"
+        ] == ["clarifier"]
+        assert "<ADMIN_HINT>" in messages[1]["content"]
+        assert "Сделай совет конкретнее" in messages[1]["content"]
+        return json.dumps(response, ensure_ascii=False)
+
+    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
+    result = interpret_structured_reading(
+        {
+            "question": "Что важно учесть?",
+            "deck": "jane_austen",
+            "spread": {"name_ru": "Авторская схема"},
+            "positions": positions,
+            "clarifier": True,
+            "hint": "Сделай совет конкретнее",
+            "draws": draws,
+        }
+    )
+    assert len(result["facts"]["positions"]) == 3
+    assert result["facts"]["positions"][-1]["position_id"] == "clarifier"
+    assert result["facts"]["positions"][-1]["position_title"] == "Уточнение"
+    assert "Уточнение" in result["text"]
+
+
 def test_local_lab_access_is_loopback_only_and_explicitly_enabled(monkeypatch):
     monkeypatch.setattr(
         "app.api.routes.get_settings", lambda: SimpleNamespace(lab_local_test_mode=True)
@@ -507,7 +752,7 @@ def test_local_lab_access_is_loopback_only_and_explicitly_enabled(monkeypatch):
                 "path": "/api/lab/available",
                 "raw_path": b"/api/lab/available",
                 "query_string": b"",
-                "headers": [],
+                "headers": [(b"host", b"127.0.0.1:8000")],
                 "client": (host, 12345),
                 "server": (host, 8000),
             }
@@ -704,9 +949,9 @@ def test_structured_pipeline_supports_six_card_day_spread(monkeypatch):
         assert schema["properties"]["positions"]["minItems"] == 6
         assert schema["properties"]["positions"]["maxItems"] == 6
         item_schemas = schema["properties"]["positions"]["items"]["oneOf"]
-        assert item_schemas[0]["properties"]["interpretation"]["maxLength"] == 260
-        assert schema["properties"]["synthesis"]["maxLength"] == 348
-        assert schema["properties"]["advice"]["maxLength"] == 195
+        assert item_schemas[0]["properties"]["interpretation"]["maxLength"] == 350
+        assert schema["properties"]["synthesis"]["maxLength"] == 600
+        assert schema["properties"]["advice"]["maxLength"] == 350
         return json.dumps(response, ensure_ascii=False)
 
     monkeypatch.setattr(OllamaClient, "chat", fake_chat)

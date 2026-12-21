@@ -1,17 +1,10 @@
 {
+  "version": 2,
   "deck": "Tarot of Jane Austen (Таро Джейн Остин)",
   "cards": 78,
-  "major": 22,
-  "minor": 56,
   "spreads": 25,
-  "rules": 10,
   "documents": 113,
-  "verified_scenes": {
-    "major": 22,
-    "court": 16,
-    "pips": 7,
-    "pips_total": 40
-  },
+  "model_visible_docs": 110,
   "sources": {
     "tarotman": "https://tarotman.ru/kolodyi/taro-dzheyn-ostin.html",
     "tarotmuse": "https://www.tarotmuse.com/articlejane.html",

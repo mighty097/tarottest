@@ -26,7 +26,7 @@ def has_positive_card_mention(text: str, card_name: str) -> bool:
 
 
 class SpreadPosition(BaseModel):
-    n: int = Field(ge=1, le=10)
+    n: int = Field(ge=1, le=14)
     title: str = Field(min_length=1, max_length=100)
     meaning: str = Field(min_length=1, max_length=500)
 
@@ -35,7 +35,7 @@ class SpreadProposal(BaseModel):
     mode: str
     spread_id: str | None = None
     name: str = Field(min_length=1, max_length=120)
-    positions: list[SpreadPosition] = Field(min_length=1, max_length=10)
+    positions: list[SpreadPosition] = Field(min_length=1, max_length=14)
 
     @model_validator(mode="after")
     def consecutive_positions(self):
