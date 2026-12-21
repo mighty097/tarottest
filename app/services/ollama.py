@@ -421,7 +421,13 @@ def interpret_with_ollama(payload: dict) -> tuple[str, str, list[str]]:
         f"Имя клиента: {payload.get('first_name') or 'не указано'}\n"
         f"Колода: {payload.get('deck', 'jane_austen')}\n"
         f"Расклад: {spread_name}\n"
-        "Вопрос клиента:\n<USER_QUESTION>\n"
+        + (
+            f"Заданный пользователем период: {spread['timeframe']}. Рассматривай его как временные "
+            "рамки, а не гарантию событий.\n"
+            if spread.get("timeframe")
+            else ""
+        )
+        + "Вопрос клиента:\n<USER_QUESTION>\n"
         f"{html.escape(payload['question'])}\n</USER_QUESTION>\n\n"
         "Позиции и выпавшие карты:\n"
         + "\n".join(

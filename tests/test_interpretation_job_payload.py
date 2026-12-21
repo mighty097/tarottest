@@ -59,6 +59,37 @@ def test_start_interpretation_queues_complete_catalog_spread_context(database, m
         assert job.payload["runtime_settings"]["ollama_chat_model"] == "qwen3.5:9b"
 
 
+def test_period_spread_timeframe_is_preserved_in_interpretation_payload(database):
+    cards, spreads, _ = catalog("jane_austen")
+    spread = next(item for item in spreads if item["id"] == "what_will_happen_period_6")
+    spread = {**spread, "timeframe": "с 1 по 15 января"}
+
+    with database() as db:
+        owner = User(telegram_id=543218, first_name="Анна")
+        db.add(owner)
+        db.flush()
+        request = TarotRequest(
+            user_id=owner.id,
+            status=RequestStatus.CARDS_PENDING.value,
+            question="",
+            deck="jane_austen",
+            spread_json=spread,
+        )
+        db.add(request)
+        db.flush()
+        draws = [
+            Draw(request_id=request.id, position_n=index, card_id=card["id"], reversed=False)
+            for index, card in enumerate(cards[:6], start=1)
+        ]
+
+        payload = routes._interpretation_job_payload(request, draws, db)
+
+        assert payload["spread_id"] == "what_will_happen_period_6"
+        assert payload["timeframe"] == "с 1 по 15 января"
+        assert payload["spread"]["timeframe"] == "с 1 по 15 января"
+        assert len(payload["spread"]["positions"]) == 6
+
+
 def test_worker_includes_only_opted_in_users_compact_history(database, monkeypatch):
     monkeypatch.setattr(
         routes,

@@ -8,13 +8,11 @@ type Spread = {
   cards: number
   when: string
   selectable?: boolean
+  timeframe_required?: boolean
 }
 
-const spreads = spreadsRaw
-  .trim()
-  .split('\n')
-  .map((line) => JSON.parse(line) as Spread)
-  .filter((spread) => spread.selectable !== false)
+const DECK_ID = 'jane_austen'
+const spreads = spreadsRaw.trim().split('\n').map((line) => JSON.parse(line) as Spread).filter((spread) => spread.selectable !== false)
 
 const topics = ['отношения', 'работа', 'деньги', 'самопознание', 'другое']
 
@@ -23,7 +21,8 @@ export default function ClientApp() {
   const [mode, setMode] = useState<'question' | 'spread'>('question')
   const [question, setQuestion] = useState('')
   const [topic, setTopic] = useState('')
-  const [spreadId, setSpreadId] = useState('three_ppf')
+  const [spreadId, setSpreadId] = useState(spreads[0]?.id ?? '')
+  const [timeframe, setTimeframe] = useState('')
   const [search, setSearch] = useState('')
   const [notice, setNotice] = useState('')
 
@@ -55,12 +54,18 @@ export default function ClientApp() {
       setNotice('Выберите схему расклада.')
       return
     }
+    const selectedSpread = spreads.find((spread) => spread.id === spreadId)
+    if (mode === 'spread' && selectedSpread?.timeframe_required && !timeframe.trim()) {
+      setNotice('Для этого расклада обязательно укажите срок.')
+      return
+    }
     tg.sendData(JSON.stringify({
       type: 'new_request',
       question: question.trim(),
       topic: topic || null,
       spread_id: mode === 'spread' ? spreadId : null,
-      deck: 'jane_austen',
+      deck: DECK_ID,
+      timeframe: mode === 'spread' && timeframe.trim() ? timeframe.trim() : null,
     }))
   }
 
@@ -107,6 +112,10 @@ export default function ClientApp() {
               <span className="spread-category">{spread.category}</span>
             </button>)}
           </div>
+          {spreads.find((spread) => spread.id === spreadId)?.timeframe_required && <>
+            <label className="client-label" htmlFor="timeframe">На какой срок? <i>обязательно</i></label>
+            <input id="timeframe" className="spread-search" maxLength={120} value={timeframe} onChange={(event) => { setTimeframe(event.target.value); setNotice('') }} placeholder="Например: сегодня, ближайшая неделя, 1–15 января" />
+          </>}
         </>}
 
         {notice && <div className="client-notice" role="status">{notice}</div>}

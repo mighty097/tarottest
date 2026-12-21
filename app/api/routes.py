@@ -15,7 +15,7 @@ from app.core.config import get_settings
 from app.core.security import validate_init_data, worker_auth
 from app.core.states import RequestStatus, transition
 from app.db import AuditLog, Draw, Feedback, Interpretation, Job, Setting, TarotRequest, User
-from app.services.catalog import available_decks, catalog
+from app.services.catalog import catalog
 from app.services.lab_run_log import append_lab_run
 from app.services.queue import claim, enqueue, fail_expired_jobs
 from app.services.reading_stats import build_edit_stats
@@ -153,6 +153,7 @@ def _interpretation_job_payload(
         "spread_id": candidate_spread_id,
         "spread_name": spread.get("name_ru") or spread.get("name") or "",
         "spread": spread,
+        "timeframe": spread.get("timeframe"),
         "clarifier": bool(spread.get("clarifier", False)),
         "draws": [
             {"position_n": item.position_n, "card_id": item.card_id, "reversed": item.reversed}
@@ -174,6 +175,7 @@ class NewRequest(BaseModel):
     topic: Literal["отношения", "работа", "деньги", "самопознание", "другое"] | None = None
     spread_id: str | None = None
     deck: str | None = None
+    timeframe: str | None = Field(default=None, max_length=120)
 
 
 class DrawInput(BaseModel):
@@ -188,7 +190,7 @@ class CardLineInput(BaseModel):
 
 class LabReadingInput(BaseModel):
     question: str = Field(min_length=1, max_length=500)
-    deck: str = Field(default="jane_austen", min_length=1, max_length=64)
+    deck: Literal["jane_austen"] = "jane_austen"
     draws: list[DrawInput] = Field(min_length=1, max_length=14)
     spread_id: str = Field(default="what_will_happen_5", min_length=1, max_length=64)
     clarifier: bool = False
@@ -264,7 +266,7 @@ class RuntimeSettings(BaseModel):
     max_spread_positions: int = Field(default=14, ge=1, le=14)
     enable_reversals: bool = False
     signature: str = Field(default="Расклад — повод для размышления, а не прогноз", max_length=200)
-    default_deck: str = Field(default="jane_austen", min_length=1, max_length=64)
+    default_deck: Literal["jane_austen"] = "jane_austen"
 
 
 @router.get("/health")
@@ -274,17 +276,14 @@ def health():
 
 @router.get("/decks")
 def get_decks(user: dict = Depends(lab_user), db: Session = Depends(get_db)):
-    stored = db.get(Setting, "runtime")
-    default_deck = (
-        stored.value.get("default_deck", get_settings().default_deck)
-        if stored
-        else get_settings().default_deck
-    )
-    return {"items": available_decks(), "default_deck": default_deck}
+    return {
+        "items": [{"id": "jane_austen", "name": "Таро Джейн Остин"}],
+        "default_deck": "jane_austen",
+    }
 
 
 @router.get("/catalog")
-def get_catalog(deck: str = "jane_austen", user: dict = Depends(lab_user)):
+def get_catalog(deck: Literal["jane_austen"] = "jane_austen", user: dict = Depends(lab_user)):
     try:
         cards, spreads, _ = catalog(deck)
     except (ValueError, FileNotFoundError) as exc:
@@ -317,12 +316,7 @@ async def create_request(
         and not valid_invite
     ):
         raise HTTPException(403, "Доступ по приглашению")
-    stored_settings = db.get(Setting, "runtime")
-    deck_id = body.deck or (
-        stored_settings.value.get("default_deck", settings.default_deck)
-        if stored_settings
-        else settings.default_deck
-    )
+    deck_id = "jane_austen"
     if not body.question.strip() and not body.spread_id:
         raise HTTPException(422, "Укажите вопрос или готовый расклад")
     try:
@@ -333,6 +327,12 @@ async def create_request(
         s["id"] for s in deck_spreads if s.get("selectable", True)
     }:
         raise HTTPException(422, "Неизвестный расклад")
+    selected_spread = next((s for s in deck_spreads if s["id"] == body.spread_id), None)
+    timeframe = (body.timeframe or "").strip()
+    if selected_spread and selected_spread.get("timeframe_required") and not timeframe:
+        raise HTTPException(422, "Для этого расклада обязательно укажите срок")
+    if selected_spread and timeframe:
+        selected_spread = {**selected_spread, "timeframe": timeframe}
     since = datetime.now(UTC) - timedelta(days=1)
     existing = db.scalar(select(User).where(User.telegram_id == tg["id"]))
     if not existing:
@@ -386,10 +386,9 @@ async def create_request(
             "Вопрос требует личного рассмотрения ведущим; автоматическая трактовка отключена."
         )
         if body.spread_id:
-            request.spread_json = next(s for s in deck_spreads if s["id"] == body.spread_id)
+            request.spread_json = selected_spread
     elif body.spread_id:
-        spread = next(s for s in catalog(deck_id)[1] if s["id"] == body.spread_id)
-        request.spread_json = spread
+        request.spread_json = selected_spread
         request.status = transition(request.status, RequestStatus.SPREAD_READY).value
     else:
         request.status = transition(request.status, RequestStatus.SPREAD_PENDING).value
@@ -406,11 +405,10 @@ async def create_request(
     request_id = request.id
     status = request.status
     db.commit()
-    spread_title = (
-        next((item["name_ru"] for item in deck_spreads if item["id"] == body.spread_id), "")
-        if body.spread_id
-        else ("Требует личного внимания ведущего" if sensitive else "Новая схема")
-    )
+    if body.spread_id and selected_spread:
+        spread_title = selected_spread["name_ru"] + (f" · {timeframe}" if timeframe else "")
+    else:
+        spread_title = "Требует личного внимания ведущего" if sensitive else "Новая схема"
     await notify_new_request(
         request_id, tg.get("first_name", ""), body.question, spread_title, priority=sensitive
     )
@@ -866,9 +864,13 @@ def get_admin_settings(user: dict = Depends(current_user), db: Session = Depends
         max_interpretation_tokens=get_settings().max_interpretation_tokens,
         max_spread_positions=get_settings().max_spread_positions,
         enable_reversals=get_settings().enable_reversals,
-        default_deck=get_settings().default_deck,
+        default_deck="jane_austen",
     )
-    return {**(stored.value if stored else defaults.model_dump()), "auto_send": False}
+    return {
+        **(stored.value if stored else defaults.model_dump()),
+        "default_deck": "jane_austen",
+        "auto_send": False,
+    }
 
 
 @router.put("/admin/settings")
@@ -880,10 +882,7 @@ def update_admin_settings(
     require_admin(user)
     body.auto_send = False
     stored = db.get(Setting, "runtime")
-    try:
-        catalog(body.default_deck)
-    except (ValueError, FileNotFoundError) as exc:
-        raise HTTPException(422, "Колода по умолчанию не найдена") from exc
+    body.default_deck = "jane_austen"
     if stored:
         stored.value = body.model_dump()
     else:

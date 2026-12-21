@@ -116,3 +116,57 @@ def test_invite_only_rejects_uninvited_telegram_user(database, monkeypatch):
         )
 
     assert exc_info.value.status_code == 403
+
+
+def test_period_spread_requires_and_persists_timeframe(database, monkeypatch):
+    sent_to_admin = []
+
+    async def notify_admin(*args, **kwargs):
+        sent_to_admin.append((args, kwargs))
+
+    async def send_client(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(
+        routes,
+        "get_settings",
+        lambda: SimpleNamespace(
+            invite_code="",
+            invite_only=False,
+            whitelist=set(),
+            admins=set(),
+            daily_request_limit=5,
+            default_deck="jane_austen",
+        ),
+    )
+    monkeypatch.setattr(routes, "notify_new_request", notify_admin)
+    monkeypatch.setattr(routes, "send_client_message", send_client)
+
+    with database() as db:
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(
+                routes.create_request(
+                    routes.NewRequest(spread_id="what_will_happen_period_6", deck="jane_austen"),
+                    {"user": {"id": 234567, "first_name": "Тест", "username": None}},
+                    db,
+                )
+            )
+        assert exc_info.value.status_code == 422
+        assert "срок" in exc_info.value.detail
+
+        result = asyncio.run(
+            routes.create_request(
+                routes.NewRequest(
+                    spread_id="what_will_happen_period_6",
+                    deck="another_deck",
+                    timeframe="ближайшая неделя",
+                ),
+                {"user": {"id": 234567, "first_name": "Тест", "username": None}},
+                db,
+            )
+        )
+        request = db.get(TarotRequest, result["id"])
+        assert request.deck == "jane_austen"
+        assert request.spread_json["timeframe"] == "ближайшая неделя"
+        assert len(request.spread_json["positions"]) == 6
+        assert "ближайшая неделя" in sent_to_admin[-1][0][3]

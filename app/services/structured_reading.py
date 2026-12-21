@@ -714,6 +714,7 @@ def interpret_structured_reading(payload: dict) -> dict:
         )
     writer_facts = {
         "spread_title": facts["spread_title"],
+        "timeframe": spread.get("timeframe"),
         "positions": [
             {
                 "position_id": item["position_id"],
@@ -733,7 +734,13 @@ def interpret_structured_reading(payload: dict) -> dict:
     question = str(payload.get("question", "Что будет?")).strip()
     user = (
         f"Расклад: {facts['spread_title']} ({len(positions)} карт).\n"
-        "Вопрос пользователя:\n<USER_QUESTION>\n"
+        + (
+            f"Заданный пользователем период: {spread['timeframe']}. Учитывай его как временные "
+            "рамки вопроса, но не обещай конкретные события и не выдавай вероятности за гарантии.\n"
+            if spread.get("timeframe")
+            else ""
+        )
+        + "Вопрос пользователя:\n<USER_QUESTION>\n"
         + question.replace("<", "&lt;").replace(">", "&gt;")
         + "\n</USER_QUESTION>\n\n"
         "Данные для интерпретации (счёт и сюжетные сведения сюда не входят):\n"

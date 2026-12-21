@@ -4,7 +4,10 @@ from app.services.catalog import available_decks, catalog, deck_directory
 def test_dataset_counts_and_aliases():
     cards, spreads, knowledge = catalog()
     assert len(cards) == 78
-    assert len(spreads) == 25
+    assert len(spreads) == 26
+    assert spreads[0]["id"] == "what_will_happen_period_6"
+    assert len(spreads[0]["positions"]) == 6
+    assert spreads[0]["timeframe_required"] is True
     assert len(knowledge) == 113
     assert all("name_ru" in card and "aliases_ru" in card for card in cards)
 

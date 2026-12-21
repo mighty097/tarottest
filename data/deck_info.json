@@ -2,7 +2,7 @@
   "version": 2,
   "deck": "Tarot of Jane Austen (Таро Джейн Остин)",
   "cards": 78,
-  "spreads": 25,
+  "spreads": 26,
   "documents": 113,
   "model_visible_docs": 110,
   "sources": {
