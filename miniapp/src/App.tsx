@@ -21,7 +21,7 @@ const statusNames: Record<string, string> = { new: 'Новая', spread_pending:
 
 export default function App() {
   const tg = window.Telegram?.WebApp
-  const [tab, setTab] = useState<'new' | 'mine' | 'admin' | 'lab'>('new')
+  const [tab, setTab] = useState<'new' | 'mine' | 'admin' | 'lab'>(window.location.pathname.endsWith('/admin.html') ? 'admin' : 'new')
   const [mode, setMode] = useState<'question' | 'spread'>('question')
   const [question, setQuestion] = useState('')
   const [topic, setTopic] = useState('')
@@ -62,13 +62,19 @@ export default function App() {
   const initData = tg?.initData ?? ''
 
   async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const response = await fetch(`${API}${path}`, { ...init, headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': initData, ...init.headers } })
+    let response: Response
+    try {
+      response = await fetch(`${API}${path}`, { ...init, headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': initData, ...init.headers } })
+    } catch {
+      throw new Error(`Не удалось связаться с локальным API (${API}). Проверьте, что backend запущен на этом ноутбуке. Если он уже работает, перезапустите uvicorn после изменения MINIAPP_ORIGIN: браузер мог сохранить старую CORS-конфигурацию.`)
+    }
     if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || `Ошибка ${response.status}`)
     return response.status === 204 ? undefined as T : response.json()
   }
   async function refreshMine() { setRequests(await api<RequestRow[]>('/requests')) }
   async function refreshAdmin() {
-    try { const [rows, settings] = await Promise.all([api<RequestRow[]>('/admin/requests'), api<RuntimeSettings>('/admin/settings')]); setAdminRows(rows); setRuntimeSettings(settings); setIsAdmin(true) } catch { setIsAdmin(false) }
+    const [rows, settings] = await Promise.all([api<RequestRow[]>('/admin/requests'), api<RuntimeSettings>('/admin/settings')])
+    setAdminRows(rows); setRuntimeSettings(settings); setIsAdmin(true)
   }
   useEffect(() => {
     tg?.ready(); tg?.expand()
@@ -110,6 +116,10 @@ export default function App() {
         const target = requestParam ? adminResult.value.find(row => row.id === Number(requestParam)) : undefined
         if (target) { setTab('admin'); void openAdmin(target) }
       } else {
+        if (window.location.pathname.endsWith('/admin.html')) {
+          const failure = adminResult.status === 'rejected' ? adminResult.reason : settingsResult.status === 'rejected' ? settingsResult.reason : null
+          setNotice(failure instanceof Error ? failure.message : 'Не удалось проверить права администратора. Откройте панель из Telegram Desktop.')
+        }
         const labResult = await api<{ available: boolean }>('/lab/available').catch(() => ({ available: false }))
         if (!cancelled && labResult.available) setLabAvailable(true)
       }

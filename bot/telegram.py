@@ -15,7 +15,7 @@ log = logging.getLogger(__name__)
 
 def make_bot() -> Bot:
     settings = get_settings()
-    session = AiohttpSession(proxy=settings.telegram_proxy)
+    session = AiohttpSession(proxy=settings.telegram_proxy or None)
     server = TelegramAPIServer.from_base(settings.bot_api_base)
     return Bot(
         settings.bot_token,

@@ -27,6 +27,37 @@ def test_feedback_keyboard_has_three_explicit_self_report_options():
     ]
 
 
+def test_empty_telegram_proxy_is_treated_as_unset(monkeypatch):
+    from types import SimpleNamespace
+
+    captured = {}
+
+    class FakeSession:
+        def __init__(self, *, proxy):
+            captured["proxy"] = proxy
+
+    class FakeBot:
+        def __init__(self, token, *, session, server, default):
+            captured["token"] = token
+            captured["session"] = session
+
+    class FakeServer:
+        @staticmethod
+        def from_base(value):
+            return value
+
+    monkeypatch.setattr(telegram, "get_settings", lambda: SimpleNamespace(
+        telegram_proxy="", bot_api_base="https://api.telegram.org", bot_token="test-token"
+    ))
+    monkeypatch.setattr(telegram, "AiohttpSession", FakeSession)
+    monkeypatch.setattr(telegram, "TelegramAPIServer", FakeServer)
+    monkeypatch.setattr(telegram, "Bot", FakeBot)
+
+    telegram.make_bot()
+
+    assert captured["proxy"] is None
+
+
 def test_client_sender_preserves_only_renderer_supplied_html(monkeypatch):
     sent = []
 
