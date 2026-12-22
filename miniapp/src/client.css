@@ -47,3 +47,8 @@ button { cursor: pointer; }
 .client-footer { margin-top: 25px; color: #8e7c7d; font-size: 8px; letter-spacing: .2em; text-align: center; }
 .client-footer span { margin: 0 5px; }
 @media (max-width: 480px) { .client-shell { padding-right: 14px; padding-left: 14px; } .client-form { padding: 21px 16px; } .client-header { padding-right: 4px; padding-left: 4px; } }
+.client-memory { display: flex; align-items: flex-start; gap: 11px; margin: 20px 2px 0; padding: 14px; border: 1px solid var(--line); border-radius: 11px; background: #171518aa; cursor: pointer; }
+.client-memory input { flex: 0 0 auto; width: 17px; height: 17px; margin: 2px 0 0; accent-color: var(--wine); }
+.client-memory span { display: grid; gap: 5px; }
+.client-memory b { color: var(--ink); font-size: 12px; }
+.client-memory small { color: var(--muted); font-size: 10px; line-height: 1.5; }

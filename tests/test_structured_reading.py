@@ -13,15 +13,19 @@ from app.services.reading_facts_reference import validate_manual_text
 from app.services.reading_validation import (
     validate_distribution_claims,
     validate_position_alignment,
+    validate_position_causal_claims,
     validate_reading_claims,
     validate_synthesis_claims,
 )
 from app.services.structured_reading import (
     WHAT_WILL_HAPPEN_DAY_POSITIONS,
     WHAT_WILL_HAPPEN_POSITIONS,
+    StructuredPosition,
     StructuredReading,
     _field_budgets,
+    _is_supported_parallel_phrase,
     _position_reading_focus,
+    _position_response_contract,
     _response_schema,
     build_reading_facts,
     interpret_structured_reading,
@@ -29,6 +33,7 @@ from app.services.structured_reading import (
     render_reading,
     resolve_spread_positions,
     sanitize_reading_prose,
+    validate_position_completeness,
 )
 
 
@@ -60,6 +65,11 @@ def sample_draws():
         "Ключ к успеху — забота о ресурсах.",
         "Мягкое лидерство — ключевой ресурс для выхода из трудной ситуации.",
         "Это поможет построить устойчивость, чтобы получить результат.",
+        "Первая карта усиливает желание сохранить привычное положение.",
+        "Эти цепи мешают спокойному диалогу между позициями.",
+        "Ресурс может прийти через отказ от прежних ожиданий.",
+        "Старая тема трансформируется в новую возможность.",
+        "Эта позиция создаёт фундамент для следующей.",
     ],
 )
 def test_synthesis_validator_catches_narrative_causality(text):
@@ -175,6 +185,30 @@ def test_position_alignment_surfaces_positive_card_conflict_and_model_tension():
     assert any("смысловое напряжение" in flag for flag in flags)
 
 
+def test_position_tension_is_not_suppressed_by_generic_contextual_word_overlap():
+    facts = {
+        "positions": [
+            {
+                "position_id": "environment",
+                "position_title": "Окружение и влияние на восприятие",
+                "position_focus": "Люди и обстоятельства вокруг, влияющие на восприятие ситуации",
+                "orientation": "upright",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "environment",
+            "position_fit": "tension",
+            "interpretation": "Финансовые споры влияют на восприятие отношений.",
+        }
+    ]
+
+    flags = validate_position_alignment(answers, facts)
+
+    assert any("смысловое напряжение" in flag for flag in flags)
+
+
 def test_structured_fact_background_does_not_apply_upright_rank_phrase_to_mixed_orientations():
     draws = [
         {"position_n": 1, "card_id": "candles_03", "reversed": False},
@@ -242,6 +276,44 @@ def test_structured_claim_validation_checks_numeric_major_and_court_counts():
         "преобладании масти coins" in item
         for item in validate_distribution_claims("Преобладает масть Монет.", selected)
     )
+    assert any(
+        "преобладании Старших арканов" in item
+        for item in validate_distribution_claims("Старшие арканы доминируют в раскладе.", selected)
+    )
+    assert any(
+        "преобладании придворных карт" in item
+        for item in validate_distribution_claims("Придворные карты преобладают.", selected)
+    )
+
+
+def test_suit_validator_catches_suit_as_subject_of_dominance_claim():
+    cards, _, _ = catalog()
+    by_id = {card["id"]: card for card in cards}
+    selected = [
+        by_id["candles_03"],
+        by_id["coins_02"],
+        by_id["teacups_04"],
+        by_id["quills_06"],
+        by_id["coins_08"],
+    ]
+
+    flags = validate_distribution_claims("Перья доминируют в раскладе.", selected)
+
+    assert any("преобладании масти quills" in flag for flag in flags)
+
+
+def test_distribution_validator_does_not_flag_explicit_absence_of_prevalence():
+    cards, _, _ = catalog()
+    by_id = {card["id"]: card for card in cards}
+    selected = [
+        by_id["candles_03"],
+        by_id["coins_02"],
+        by_id["teacups_04"],
+        by_id["quills_06"],
+        by_id["coins_08"],
+    ]
+
+    assert validate_distribution_claims("Перья не доминируют в раскладе.", selected) == []
 
 
 def test_suit_validator_accepts_actual_count_and_rejects_false_suit_prevalence():
@@ -458,6 +530,58 @@ def test_position_alignment_checks_obstacle_help_and_goal_roles():
     assert any("не названо конкретное препятствие" in item for item in flags)
     assert any("не назван конкретный ресурс" in item for item in flags)
     assert any("не раскрывает цель или направление" in item for item in flags)
+
+
+def test_help_position_accepts_constructive_step_when_card_has_only_risks():
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "teacups_lord", "reversed": True}],
+        positions=[
+            {
+                "n": 1,
+                "id": "position_1",
+                "title": "Что помогает",
+                "meaning": "Ресурсы, навыки, поддержка.",
+            }
+        ],
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "fit",
+        "interpretation": (
+            "Чтобы нейтрализовать риск потери самостоятельности, стоит замечать чужое "
+            "влияние, не подавлять чувства и самостоятельно принимать решения."
+        ),
+    }
+
+    flags = validate_position_alignment([answer], facts)
+
+    assert not any("не назван конкретный ресурс" in item for item in flags)
+
+
+def test_help_position_accepts_action_to_resist_negative_card_influence():
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "teacups_lord", "reversed": True}],
+        positions=[
+            {
+                "n": 1,
+                "id": "position_1",
+                "title": "Что помогает",
+                "meaning": "Ресурсы, навыки, поддержка.",
+            }
+        ],
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "fit",
+        "interpretation": (
+            "Вам стоит сознательно не поддаваться чужому влиянию, не подавлять чувства, "
+            "чтобы сохранить свою позицию."
+        ),
+    }
+
+    flags = validate_position_alignment([answer], facts)
+
+    assert not any("не назван конкретный ресурс" in item for item in flags)
 
 
 def test_position_alignment_does_not_treat_what_pleases_as_a_help_resource_position():
@@ -795,8 +919,72 @@ def test_position_focus_adds_specific_rules_for_obstacle_and_yes_no_positions():
     single_yes_no = resolve_spread_positions("yes_no_1")[0]["reading_focus"]
     assert "не придумывай" in obstacle.lower()
     assert "yes_no" in yes_no
-    assert "конкретный ресурс" in helps
+    assert "ресурс" in helps
+    assert "конструктивный шаг" in helps
     assert "полю yes_no" in single_yes_no
+
+
+def test_position_response_contract_defines_the_direct_answer_type():
+    help_contract = _position_response_contract("Что помогает")
+    assert "ресурс" in help_contract
+    assert "конструктивный шаг" in help_contract
+    assert "не представляй саму слабость как ресурс" in help_contract
+    assert "источник дистанции" in _position_response_contract("Что вас разделяет")
+    assert "состояние или тенденцию этого месяца" in _position_response_contract("Март")
+    assert "практический шаг" in _position_response_contract("Совет")
+
+
+def test_structured_position_composes_core_claim_and_position_answer():
+    position = StructuredPosition(
+        position_id="position_1",
+        card_id="coins_01",
+        orientation="upright",
+        core_claim="практическая опора и устойчивость",
+        position_answer=(
+            "В вопросе о работе это указывает на возможность опереться на конкретные навыки. "
+            "Такой подход помогает оценить доступные ресурсы без поспешных выводов."
+        ),
+        position_fit="fit",
+    )
+    assert position.interpretation == (
+        "**практическая опора и устойчивость** "
+        "В вопросе о работе это указывает на возможность опереться на конкретные навыки. "
+        "Такой подход помогает оценить доступные ресурсы без поспешных выводов."
+    )
+
+
+def test_structured_reading_composes_synthesis_from_independent_themes():
+    reading = StructuredReading(
+        positions=[
+            StructuredPosition(
+                position_id="position_1",
+                card_id="coins_01",
+                orientation="upright",
+                core_claim="практическая устойчивость",
+                position_answer=(
+                    "Карта описывает доступную практическую опору в ситуации. "
+                    "Она помогает сосредоточиться на том, что уже можно применить."
+                ),
+                position_fit="fit",
+            ),
+            StructuredPosition(
+                position_id="position_2",
+                card_id="coins_02",
+                orientation="upright",
+                core_claim="внутренняя собранность",
+                position_answer=(
+                    "Карта указывает на способность сохранять внимание. "
+                    "Это поддерживает спокойный и последовательный подход."
+                ),
+                position_fit="fit",
+            )
+        ],
+        synthesis_positions=["position_1", "position_2"],
+        advice="Сопоставьте доступные факты.",
+    )
+    assert reading.synthesis == (
+        "В раскладе соседствуют темы «практическая устойчивость» и «внутренняя собранность»."
+    )
 
 
 def test_response_schema_requests_only_compact_position_fit_self_audit():
@@ -814,6 +1002,11 @@ def test_response_schema_requests_only_compact_position_fit_self_audit():
         assert item["properties"]["card_id"]["enum"] == [fact["card_id"]]
         assert item["properties"]["orientation"]["enum"] == [fact["orientation"]]
         assert item["properties"]["position_fit"]["enum"] == ["fit", "tension", "unclear"]
+        assert item["properties"]["position_answer"]["minLength"] == 80
+        assert item["properties"]["position_answer"]["maxLength"] == 260
+        assert "core_claim" not in item["properties"]
+        assert "nuance" not in item["properties"]
+        assert "interpretation" not in item["properties"]
         assert "position_reason" not in item["properties"]
         assert "ending_target" not in item["properties"]
     assert "uncertainties" not in schema["properties"]
@@ -846,8 +1039,8 @@ def test_pydantic_defaults_legacy_self_audit_fields_without_requesting_them():
 
 def test_field_budgets_come_from_v2_rules_and_do_not_scale_with_spread_size():
     budgets = _field_budgets()
-    assert budgets["interpretation_schema"] == 350
-    assert budgets["synthesis_schema"] == 600
+    assert budgets["interpretation_schema"] == 650
+    assert budgets["synthesis_schema"] == 850
     assert budgets["advice_schema"] == 350
     assert budgets["interpretation_target"] < budgets["interpretation_schema"]
     assert budgets["synthesis_target"] < budgets["synthesis_schema"]
@@ -880,7 +1073,7 @@ def test_renderer_escapes_dynamic_html_and_includes_art_background_and_signature
                     "position_id": "position_1",
                     "card_id": "candles_01",
                     "orientation": "upright",
-                    "interpretation": "Смысл <важен> и не должен ломать HTML.",
+                    "interpretation": "**Смысл важен** и не должен ломать HTML <теги>.",
                     "position_fit": "fit",
                     "position_reason": "Значение прямо отвечает позиции.",
                     "ending_target": "",
@@ -913,7 +1106,9 @@ def test_renderer_escapes_dynamic_html_and_includes_art_background_and_signature
     assert "Фон & контекст." in plain
     assert "<b>Расклад &lt;A&amp;B&gt;</b>" in html
     assert "Туз &amp; Подсвечники" in html
-    assert "&lt;важен&gt;" in html
+    assert "<b>Смысл важен</b>" in html
+    assert "&lt;теги&gt;" in html
+    assert "**" not in plain
     assert "На карте &lt;дом&gt; &amp; сад." in html
     assert "Подпись &lt;ok&gt;" in html
     assert "<script>" not in html
@@ -990,7 +1185,6 @@ def test_structured_flags_separate_blockers_from_story_information(monkeypatch):
         "uncertainties": [],
     }
     calls = []
-
     def fake_chat(self, messages, *, schema=None):
         calls.append(schema)
         if len(calls) == 1:
@@ -1129,6 +1323,113 @@ def test_synthesis_causal_language_is_flagged_for_review():
     assert validate_synthesis_claims("В раскладе соседствуют тревога и желание перемен.") == []
 
 
+def test_critic_filter_keeps_neutral_paraphrases_but_not_causal_claims():
+    meaning = "События ускоряются: новости, поездки, быстрые решения; важно успевать за темпом."
+    assert _is_supported_parallel_phrase(
+        "появятся новости и среди возможных проявлений — быстрые решения", meaning
+    )
+    assert not _is_supported_parallel_phrase(
+        "новости приведут к необходимости быстрых решений", meaning
+    )
+    assert not _is_supported_parallel_phrase("появятся новые идеи", meaning)
+    assert not _is_supported_parallel_phrase(
+        "вспыльчивость, когда начатое бросается на полпути",
+        "Нетерпение и вспыльчивость; начатое бросается на полпути.",
+    )
+
+
+def test_position_causal_validator_blocks_unsupported_links_but_allows_card_meaning():
+    facts = {
+        "positions": [
+            {
+                "position_id": "past",
+                "position_title": "Прошлое",
+                "meaning": (
+                    "Внутренний или внешний разлад; выбор из страха либо под чужим влиянием."
+                ),
+            },
+            {
+                "position_id": "present",
+                "position_title": "Настоящее",
+                "meaning": (
+                    "Планы буксуют, ожидаемое не приходит вовремя; стоит пересмотреть расчёты."
+                ),
+            },
+            {
+                "position_id": "future",
+                "position_title": "Будущее",
+                "meaning": "Нетерпение и вспыльчивость; начатое бросается на полпути.",
+            },
+            {
+                "position_id": "perfectionism",
+                "position_title": "Контекст",
+                "meaning": "Работа превращается в рутину; перфекционизм мешает закончить.",
+            },
+            {
+                "position_id": "arrogance",
+                "position_title": "Риск",
+                "meaning": "Признание не приходит или успех оказывается показным; риск зазнайства.",
+            },
+            {
+                "position_id": "death_reversed",
+                "position_title": "Будущее",
+                "meaning": (
+                    "Цепляние за отжившее; кризис затягивается, "
+                    "потому что от старого не отказываются."
+                ),
+            },
+            {
+                "position_id": "missed_offers",
+                "position_title": "Где вы сейчас",
+                "meaning": (
+                    "Эмоциональная усталость и апатия; человек не замечает то, что ему предлагают."
+                ),
+            },
+        ]
+    }
+    answers = [
+        {
+            "position_id": "past",
+            "interpretation": "Выбор из страха уже привёл к нынешнему разладу.",
+        },
+        {
+            "position_id": "present",
+            "interpretation": "Планы буксуют из-за задержек и недостатка расчётов.",
+        },
+        {
+            "position_id": "future",
+            "interpretation": "Вспыльчивость приведёт к тому, что начатое бросят на полпути.",
+        },
+        {
+            "position_id": "perfectionism",
+            "interpretation": "Работа выполняется кое-как из-за перфекционизма.",
+        },
+        {
+            "position_id": "arrogance",
+            "interpretation": "Самолюбие мешает увидеть реальную картину успеха.",
+        },
+        {
+            "position_id": "death_reversed",
+            "interpretation": (
+                "Если вы продолжите цепляться за старые подходы, кризис может затянуться."
+            ),
+        },
+        {
+            "position_id": "missed_offers",
+            "interpretation": (
+                "Эмоциональная усталость и апатия мешают заметить предложения от коллег."
+            ),
+        },
+    ]
+    issues = validate_position_causal_claims(answers, facts)
+    assert {item["position_id"] for item in issues} == {
+        "past",
+        "present",
+        "future",
+        "arrogance",
+    }
+
+
 def test_pipeline_repairs_causal_synthesis_without_rewriting_other_fields(monkeypatch):
     draws = sample_draws()
     response = {
@@ -1137,7 +1438,10 @@ def test_pipeline_repairs_causal_synthesis_without_rewriting_other_fields(monkey
                 "position_id": position["id"],
                 "card_id": draw["card_id"],
                 "orientation": "reversed" if draw["reversed"] else "upright",
-                "interpretation": f"Позиция {position['n']}: значение карты важно для вопроса.",
+                    "interpretation": (
+                        f"Позиция {position['n']}: значение карты важно для вопроса. "
+                        "Дополнительно карта раскрывает отдельный нюанс этой темы."
+                    ),
                 "position_fit": "fit",
                 "position_reason": "Значение карты отвечает смыслу этой позиции.",
                 "ending_target": "",
@@ -1178,8 +1482,10 @@ def test_pipeline_regenerates_fields_that_reach_schema_length_caps(monkeypatch):
                 "position_id": position["id"],
                 "card_id": draw["card_id"],
                 "orientation": "reversed" if draw["reversed"] else "upright",
-                "interpretation": (
-                    f"Позиция {position['n']}: карта раскрывает отдельный аспект вопроса."
+                "position_answer": (
+                    f"В этой позиции карта описывает отдельный аспект вопроса "
+                    f"номер {position['n']}. Дополнительно она указывает на важный нюанс "
+                    "этой темы без категоричного прогноза."
                 ),
                 "position_fit": "fit",
                 "position_reason": "Значение карты отвечает смыслу этой позиции.",
@@ -1187,8 +1493,8 @@ def test_pipeline_regenerates_fields_that_reach_schema_length_caps(monkeypatch):
             }
             for position, draw in zip(WHAT_WILL_HAPPEN_POSITIONS, draws, strict=True)
         ],
-        "synthesis": "С" * 600,
-        "advice": "А" * 350,
+        "synthesis_positions": ["situation", "influences"],
+        "advice": "А" * 400,
         "uncertainties": [],
     }
     calls = []
@@ -1197,11 +1503,10 @@ def test_pipeline_regenerates_fields_that_reach_schema_length_caps(monkeypatch):
         calls.append(schema)
         if len(calls) == 1:
             return json.dumps(initial, ensure_ascii=False)
-        assert schema["properties"]["synthesis"]["maxLength"] == 700
+        assert schema["required"] == ["advice"]
         assert schema["properties"]["advice"]["maxLength"] == 400
         return json.dumps(
             {
-                "synthesis": "В раскладе соседствуют напряжение и стремление к устойчивости.",
                 "advice": "Сопоставьте доступные факты и выберите один последовательный шаг.",
             },
             ensure_ascii=False,
@@ -1243,7 +1548,10 @@ def test_writer_receives_v2_model_context_and_background_but_no_counters(monkeyp
                 "position_id": position["id"],
                 "card_id": draw["card_id"],
                 "orientation": "upright",
-                "interpretation": "Карта показывает отдельный аспект ситуации.",
+                    "interpretation": (
+                        "Карта показывает отдельный аспект ситуации. "
+                        "Дополнительно она помогает точнее рассмотреть этот вопрос."
+                    ),
                 "position_fit": "fit",
                 "position_reason": "Значение карты отвечает смыслу этой позиции.",
                 "ending_target": "",
@@ -1416,7 +1724,10 @@ def test_structured_pipeline_makes_one_schema_call_and_renders_all_cards(monkeyp
                 "position_id": position["id"],
                 "card_id": draw["card_id"],
                 "orientation": "reversed" if draw["reversed"] else "upright",
-                "interpretation": f"Интерпретация позиции {position['n']}.",
+                    "interpretation": (
+                        f"Интерпретация позиции {position['n']}. "
+                        "Второе предложение раскрывает её значение для вопроса."
+                    ),
                 "position_fit": "fit",
                 "position_reason": "Значение карты прямо отвечает роли позиции.",
                 "ending_target": "",
@@ -1469,7 +1780,7 @@ def test_structured_reading_schema_enforces_compact_field_budgets():
                         "position_id": "situation",
                         "card_id": "candles_01",
                         "orientation": "upright",
-                        "interpretation": "x" * 501,
+                        "interpretation": "x" * 701,
                         "position_fit": "fit",
                         "position_reason": "Значение прямо отвечает позиции.",
                         "ending_target": "",
@@ -1480,6 +1791,35 @@ def test_structured_reading_schema_enforces_compact_field_budgets():
                 "uncertainties": [],
             }
         )
+
+
+def test_what_ends_focus_does_not_trigger_goal_position_false_positive():
+    draws = [
+        {"position_n": 1, "card_id": "maj_21_world", "reversed": False},
+        {"position_n": 2, "card_id": "quills_02", "reversed": False},
+        {"position_n": 3, "card_id": "maj_04_emperor", "reversed": True},
+        {"position_n": 4, "card_id": "quills_03", "reversed": False},
+        {"position_n": 5, "card_id": "maj_14_temperance", "reversed": True},
+        {"position_n": 6, "card_id": "quills_08", "reversed": True},
+    ]
+    facts = build_reading_facts(draws, positions=WHAT_WILL_HAPPEN_DAY_POSITIONS)
+    answers = [
+        {
+            "position_id": item["position_id"],
+            "position_fit": "fit",
+            "interpretation": (
+                "Заканчивается ощущение скованности и ограничений. "
+                "Появляется возможность взглянуть на обстоятельства иначе."
+                if item["position_id"] == "what_ends"
+                else "Карта раскрывает тему своей позиции."
+            ),
+        }
+        for item in facts["positions"]
+    ]
+
+    flags = validate_position_alignment(answers, facts)
+
+    assert not any("Что закончится?" in flag for flag in flags)
 
 
 def test_sanitizer_removes_dangling_model_fragments_without_cutting_full_sentences():
@@ -1507,6 +1847,18 @@ def test_sanitizer_removes_dangling_model_fragments_without_cutting_full_sentenc
     assert reading.advice == "Проверьте факты."
     assert reading.uncertainties == ["Неопределённость остаётся открытой."]
     assert len(flags) == 3
+
+
+def test_position_completeness_rejects_bare_bold_thesis_before_rendering():
+    assert validate_position_completeness("**пауза и смена угла зрения**")
+    assert validate_position_completeness("**пауза и смена угла зрения**.")
+    assert validate_position_completeness(
+        "**пауза и смена угла зрения**. Это помогает пересмотреть ситуацию."
+    ) == []
+    assert validate_position_completeness(
+        "**пауза и смена угла зрения**. Это помогает пересмотреть ситуацию. "
+        "Второе наблюдение раскрывает дополнительный нюанс карты."
+    ) == []
 
 
 def test_ending_target_prefers_a_card_keyword_already_present_in_interpretation():
@@ -1589,8 +1941,11 @@ def test_structured_pipeline_supports_six_card_day_spread(monkeypatch):
         assert schema["properties"]["positions"]["minItems"] == 6
         assert schema["properties"]["positions"]["maxItems"] == 6
         item_schemas = schema["properties"]["positions"]["items"]["oneOf"]
-        assert item_schemas[0]["properties"]["interpretation"]["maxLength"] == 350
-        assert schema["properties"]["synthesis"]["maxLength"] == 600
+        assert item_schemas[0]["properties"]["position_answer"]["maxLength"] == 260
+        assert "core_claim" not in item_schemas[0]["properties"]
+        assert schema["properties"]["synthesis_positions"]["minItems"] == 2
+        assert schema["properties"]["synthesis_positions"]["maxItems"] == 3
+        assert "synthesis" not in schema["properties"]
         assert schema["properties"]["advice"]["maxLength"] == 350
         return json.dumps(response, ensure_ascii=False)
 
@@ -1622,7 +1977,10 @@ def test_pipeline_repairs_only_the_field_with_a_false_numeric_claim(monkeypatch)
                 "interpretation": (
                     "Число 4 повторяется и становится главным мотивом."
                     if position["n"] == 2
-                    else f"Позиция {position['n']} раскрывает отдельную сторону вопроса."
+                        else (
+                            f"Позиция {position['n']} раскрывает отдельную сторону вопроса. "
+                            "Дополнительно карта указывает на важный нюанс."
+                        )
                 ),
                 "position_fit": "fit",
                 "position_reason": "Значение карты прямо отвечает роли позиции.",
@@ -1665,7 +2023,10 @@ def test_pipeline_uses_independent_auditor_repairs_and_rechecks(monkeypatch):
                 "position_id": position["id"],
                 "card_id": draw["card_id"],
                 "orientation": "reversed" if draw["reversed"] else "upright",
-                "interpretation": f"Позиция {position['n']}: отдельная сторона вопроса.",
+                "position_answer": (
+                    "Это указывает на отдельную сторону вопроса в текущем положении. "
+                    "Дополнительно карта предлагает рассмотреть её без поспешных выводов."
+                ),
                 "position_fit": "fit",
             }
             for position, draw in zip(WHAT_WILL_HAPPEN_POSITIONS, draws, strict=True)
@@ -1674,21 +2035,34 @@ def test_pipeline_uses_independent_auditor_repairs_and_rechecks(monkeypatch):
         "advice": "Проверьте факты перед следующим шагом.",
     }
     calls = []
+    message_bodies = []
 
     def fake_chat(self, messages, *, schema=None):
         calls.append(schema)
+        message_bodies.append(messages)
         if "positions" in schema["properties"]:
             return json.dumps(initial, ensure_ascii=False)
         if "issues" in schema["properties"]:
-            if sum("issues" in item["properties"] for item in calls) == 1:
+            audit_count = sum("issues" in item["properties"] for item in calls)
+            if audit_count in {1, 2}:
                 return json.dumps(
                     {
                         "issues": [
                             {
                                 "field": "position_situation",
-                                "kind": "position_mismatch",
-                                "excerpt": "отдельная сторона вопроса",
-                                "reason": "не раскрыта роль позиции",
+                                "kind": "causal_overreach",
+                                "confidence": "medium",
+                                "excerpt": "отдельную сторону вопроса в текущем положении",
+                                "basis": build_reading_facts(draws)["positions"][0]["meaning"],
+                                "reason": "добавлено неподтверждённое развитие смысла",
+                                "suggested_rewrite": (
+                                    ""
+                                    if audit_count == 1
+                                    else "**самостоятельный взгляд и ясность** "
+                                    "Карта описывает самостоятельный взгляд на ситуацию без "
+                                    "лишнего шума. Второе предложение уточняет, что решение "
+                                    "лучше принимать после спокойного наблюдения."
+                                ),
                             }
                         ]
                     },
@@ -1697,9 +2071,111 @@ def test_pipeline_uses_independent_auditor_repairs_and_rechecks(monkeypatch):
             return json.dumps({"issues": []})
         assert schema["required"] == ["position_situation"]
         return json.dumps(
-            {"position_situation": "Карта описывает текущий фон ситуации."},
+            {
+                "position_situation": (
+                    "**отдельная сторона вопроса** Это указывает на отдельную сторону вопроса "
+                    "в текущем положении. Дополнительно карта предлагает рассмотреть её без "
+                    "поспешных выводов."
+                )
+            },
             ensure_ascii=False,
         )
+
+    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
+    result = interpret_structured_reading(
+        {
+            "question": "Что происходит?",
+            "draws": draws,
+            "deck": "jane_austen",
+            "runtime_settings": {
+                "ollama_chat_model": "writer-model",
+                "ollama_audit_model": "critic-model",
+                "capture_audit_trace": True,
+            },
+        }
+    )
+
+    assert len(calls) == 5
+    assert result["calls"] == 5
+    assert "Карта описывает самостоятельный взгляд на ситуацию" in result["text"]
+    assert not any("Независимый аудит" in flag for flag in result["flags"])
+    writer_payload_text = message_bodies[0][1]["content"].split(
+        "Фон расклада — готовая справочная формулировка, если порог сработал.\n", 1
+    )[1]
+    writer_payload = json.loads(writer_payload_text)
+    assert writer_payload["positions"][0]["verified_meaning"]
+    assert writer_payload["positions"][0]["response_contract"]
+    assert writer_payload["positions"][0]["verified_keywords"]
+    assert result["writer_trace"][0]["messages"][0]["content"]
+    critic_payload = json.loads(message_bodies[1][1]["content"])
+    assert critic_payload["verified_positions"][0]["verified_meaning"]
+    assert critic_payload["verified_positions"][0]["response_contract"]
+    assert "story_evidence" in critic_payload
+    critic_instructions = critic_payload["instructions"]
+    assert "Вопрос задаёт тему, но НЕ подтверждает биографические факты" in critic_instructions
+    assert "что создало напряжение в подготовке" in critic_instructions
+    assert (
+        "«вероятно» и «возможно» сами по себе не оправдывают выдуманные детали"
+        in critic_instructions
+    )
+    assert "важно успевать за темпом" in critic_instructions
+    assert "«события ускоряются» и «события ускорятся» тоже равнозначны" in critic_instructions
+    assert "работа/процесс мог превращаться в рутину" in critic_instructions
+    assert "считай их параллельными проявлениями" in critic_instructions
+    assert "нетерпение и вспыльчивость, а начатое может" in critic_instructions
+    assert "сопровождаемый новостями и быстрыми решениями" in critic_instructions
+    assert "если продолжать цепляться за старое, кризис может затянуться" in critic_instructions
+    assert "самолюбие мешает увидеть реальную картину успеха" in critic_instructions
+    assert [item["stage"] for item in result["audit_trace"]] == [
+        "initial",
+        "post_repair",
+        "final_check",
+    ]
+    assert result["audit_trace"][0]["system_prompt"]
+    assert len(result["repair_trace"]) == 2
+    assert result["repair_trace"][0]["user_prompt"]
+    assert "удали его полностью" in result["repair_trace"][0]["user_prompt"]
+    assert result["repair_trace"][1]["stage"] == "critic_suggested_rewrite"
+
+
+def test_pipeline_blocks_when_targeted_repair_fails(monkeypatch):
+    draws = sample_draws()
+    initial = {
+        "positions": [
+            {
+                "position_id": position["id"],
+                "card_id": draw["card_id"],
+                "orientation": "reversed" if draw["reversed"] else "upright",
+                "interpretation": f"Позиция {position['n']}: отдельная сторона вопроса.",
+                "position_fit": "fit",
+            }
+            for position, draw in zip(WHAT_WILL_HAPPEN_POSITIONS, draws, strict=True)
+        ],
+        "synthesis": "В раскладе соседствуют несколько самостоятельных тем.",
+        "advice": "Проверьте факты перед следующим шагом.",
+    }
+
+    def fake_chat(self, messages, *, schema=None):
+        if "positions" in schema["properties"]:
+            return json.dumps(initial, ensure_ascii=False)
+        if "issues" in schema["properties"]:
+            return json.dumps(
+                {
+                    "issues": [
+                        {
+                            "field": "position_situation",
+                            "kind": "wrong_card_meaning",
+                                "confidence": "high",
+                            "excerpt": "отдельная сторона вопроса",
+                                "basis": build_reading_facts(draws)["positions"][0]["meaning"],
+                            "reason": "значение карты не раскрыто",
+                            "suggested_rewrite": "",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        raise RuntimeError("synthetic repair outage")
 
     monkeypatch.setattr(OllamaClient, "chat", fake_chat)
     result = interpret_structured_reading(
@@ -1714,10 +2190,11 @@ def test_pipeline_uses_independent_auditor_repairs_and_rechecks(monkeypatch):
         }
     )
 
-    assert len(calls) == 4
-    assert result["calls"] == 4
-    assert "Карта описывает текущий фон ситуации." in result["text"]
-    assert not any("Независимый аудит" in flag for flag in result["flags"])
+    failed_repairs = [
+        item for item in result["flag_details"] if item["code"] == "repair_issue"
+    ]
+    assert failed_repairs
+    assert all(item["severity"] == "blocker" for item in failed_repairs)
 
 
 def test_pipeline_repairs_false_major_arcana_distribution_claim(monkeypatch):
@@ -1731,7 +2208,10 @@ def test_pipeline_repairs_false_major_arcana_distribution_claim(monkeypatch):
                 "interpretation": (
                     "В раскладе три Старших аркана, поэтому тема становится судьбоносной."
                     if position["n"] == 1
-                    else f"Позиция {position['n']} раскрывает отдельную сторону вопроса."
+                        else (
+                            f"Позиция {position['n']} раскрывает отдельную сторону вопроса. "
+                            "Дополнительно карта указывает на важный нюанс."
+                        )
                 ),
                 "position_fit": "fit",
             }

@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.core.config import get_settings
 from app.services import reading_facts_reference as v2_reference
@@ -19,6 +19,7 @@ from app.services.catalog import catalog
 from app.services.reading_validation import (
     validate_distribution_claims,
     validate_position_alignment,
+    validate_position_causal_claims,
     validate_reading_claims,
     validate_synthesis_claims,
 )
@@ -134,8 +135,11 @@ def _position_reading_focus(title: str, meaning: str) -> str:
         or re.search(r"ресурс", title.casefold())
     ):
         additions.append(
-            "Назови конкретный ресурс или поддержку, которые уже присутствуют в значении карты; "
-            "не превращай возможность в гарантированный результат."
+            "Если значение содержит ресурс или поддержку, назови их прямо. Если карта показывает "
+            "только слабость или риск и не содержит позитивной опоры, не называй эту слабость "
+            "тем, что помогает: сформулируй конкретный конструктивный шаг, который позволит "
+            "не повторять описанный перекос (например, замечать чужое влияние, не подавлять "
+            "чувства и принимать решение самостоятельно). Не утверждай, что этот навык уже есть."
         )
     if "скрытая возможность" in normalized:
         additions.append(
@@ -154,6 +158,93 @@ def _position_reading_focus(title: str, meaning: str) -> str:
         )
 
     return " ".join([base, *additions])
+
+
+def _position_response_contract(title: str) -> str:
+    """Define the direct answer a position requires before adding nuance."""
+    value = title.casefold().replace("ё", "е")
+    if any(token in value for token in ("что помогает", "ресурс", "сильная сторона")):
+        return (
+            "Назови конкретный ресурс, поддержку или уже доступную сильную сторону. Если "
+            "значение карты не содержит позитивной опоры, назови конструктивный шаг, который "
+            "поможет нейтрализовать описанный риск; не представляй саму слабость как ресурс."
+        )
+    if any(token in value for token in ("что мешает", "препятствие", "риск", "что вас разделяет")):
+        return (
+            "Назови конкретную помеху, ограничение или источник дистанции; если его нет "
+            "в значении карты, не выдумывай."
+        )
+    if "что вас объединяет" in value:
+        return "Назови реальную общую точку, связь или то, что сближает стороны."
+    if any(token in value for token in ("что порадует", "что радует", "принесет радость")):
+        return "Назови конкретную пользу, облегчение или приятную сторону карты."
+    if any(token in value for token in ("что огорчит", "что расстроит")):
+        return "Назови конкретную трудность или напряжение, которое следует из значения карты."
+    if any(token in value for token in ("что начнется", "что начнётся", "начало")):
+        return "Опиши процесс, состояние или тему, которая может начаться; не заменяй это советом."
+    if any(token in value for token in ("что закончится", "что завершится", "завершение")):
+        return (
+            "Назови состояние, процесс или тему, которая подходит к завершению; "
+            "не придумывай причины."
+        )
+    if any(token in value for token in ("совет", "следующий шаг", "что делать", "как поступить")):
+        return "Дай практический шаг или подход, прямо вытекающий из значения карты."
+    if any(token in value for token in ("прошлое", "что привело", "корни ситуации")):
+        return (
+            "Опиши предшествующий контекст или опыт, но не объявляй его "
+            "доказанной причиной настоящего."
+        )
+    if any(token in value for token in ("итог", "результат", "перспектива", "будущее", "к чему")):
+        return "Опиши вероятную тенденцию или возможный результат без обещания и гарантии."
+    month_tokens = (
+        "январ", "феврал", "март", "апрел", "мая", "июн", "июл", "август",
+        "сентябр", "октябр", "ноябр", "декабр",
+    )
+    if any(token in value for token in month_tokens):
+        return (
+            "Опиши состояние или тенденцию этого месяца именно в сфере вопроса "
+            "пользователя, а не инструкцию, что ему делать."
+        )
+    return (
+        "Дай прямой ответ на вопрос позиции, сохраняя центральное значение карты "
+        "и предмет вопроса пользователя."
+    )
+
+
+def _core_claim_from_keywords(keywords: list[str], card_name: str) -> str:
+    """Use curated deck keywords for the bold thesis instead of model-invented prose."""
+    clean = [str(item).strip().rstrip(".!?;,") for item in keywords if str(item).strip()]
+    if len(clean) >= 2:
+        return " и ".join(clean[:2])[:65]
+    if clean:
+        return clean[0][:65]
+    return card_name[:65]
+
+
+def _is_supported_parallel_phrase(excerpt: str, verified_meaning: str) -> bool:
+    """Avoid critic false positives when a neutral phrase restates listed card features."""
+    normalized = excerpt.casefold().replace("ё", "е")
+    if re.search(
+        r"из-за|потому что|так как|привел[аои]?\s+к|приводит\s+к|"
+        r"требу\w*|необходим\w*|прид[её]тся|нужно|заставля\w*|"
+        r"вызвал[аои]?|становится\s+причиной|когда\s+начатое",
+        normalized,
+    ):
+        return False
+    stop_words = {
+        "карта", "может", "могут", "будет", "будут", "этот", "этого", "один",
+        "одна", "одной", "такой", "такая", "такое", "который", "которая", "которые",
+        "среди", "возможных", "проявлений", "пользователя", "ситуации", "позиции",
+    }
+    excerpt_terms = {
+        item for item in re.findall(r"[а-яё]{5,}", normalized) if item not in stop_words
+    }
+    meaning_terms = {
+        item
+        for item in re.findall(r"[а-яё]{5,}", verified_meaning.casefold().replace("ё", "е"))
+        if item not in stop_words
+    }
+    return len(excerpt_terms & meaning_terms) >= 2
 
 
 def resolve_spread_positions(
@@ -234,7 +325,11 @@ WHAT_WILL_HAPPEN_DAY_POSITIONS = [
         "title": "Что порадует?",
         "reading_focus": (
             "Покажи, какая сторона значения карты может принести пользу, "
-            "облегчение или удовлетворение."
+            "облегчение или удовлетворение. Начни с самой приятной стороны карты: "
+            "не называй радостью «необходимость», «трудность» или «нерешительность», "
+        "если польза заключается в паузе, ясности или возможности спокойно выбрать. "
+        "Например, для карты выбора и равновесия назови «спокойствие и возможность "
+        "взвесить варианты», а не саму нерешительность."
         ),
     },
     {
@@ -246,7 +341,9 @@ WHAT_WILL_HAPPEN_DAY_POSITIONS = [
             "карта поддерживающая и её значение не содержит явного негативного элемента, "
             "не придумывай скрытую цену удовольствия, разочарование или потерю; укажи, "
             "что карта не даёт убедительного ответа для этой позиции, и поставь unclear. "
-            "Не подменяй прямое значение перевёрнутым."
+            "Не подменяй прямое значение перевёрнутым. Если карта прямо описывает давление, "
+            "потерю контроля или конфликт, это соответствует позиции и само по себе "
+            "не означает tension."
         ),
     },
     {
@@ -264,7 +361,9 @@ WHAT_WILL_HAPPEN_DAY_POSITIONS = [
         "title": "Что начнётся?",
         "reading_focus": (
             "Назови процесс, решение или этап, который получает начало; "
-            "учитывай точное значение карты."
+            "учитывай точное значение карты. Трудная или перевёрнутая карта, описывающая "
+            "начинающийся дисбаланс, спешку или напряжение, соответствует этой позиции; "
+            "не ставь tension только из-за отрицательного тона."
         ),
     },
     {
@@ -279,10 +378,11 @@ WHAT_WILL_HAPPEN_DAY_POSITIONS = [
             "в значении карты; осторожность с вложениями — не доказательство причины. "
             "Выбери один объект завершения из значения карты и прямо назови его в interpretation. "
             "Используй формулировку, которую можно подтвердить словами meaning или keywords "
-            "этой карты; не придумывай новую цель из общего контекста. "
-            "Напиши одно короткое утверждение в форме "
-            "«заканчивается [объект]». Не перечисляй альтернативы, не повторяй советную "
-            "часть значения карты и не добавляй собственный совет."
+            "этой карты; не придумывай новый объект завершения из общего контекста. "
+            "Первое предложение прямо назови в форме «заканчивается [объект]», затем "
+            "можешь раскрыть этот смысл ещё одним-двумя предложениями без новых причин "
+            "и без совета. Не перечисляй несколько альтернатив; не добавляй страхи, "
+            "повторяющиеся мысли или конкретные обстоятельства, если их нет в значении карты."
         ),
     },
 ]
@@ -293,21 +393,61 @@ class StructuredPosition(BaseModel):
     position_id: str
     card_id: str
     orientation: Literal["upright", "reversed"]
-    interpretation: str = Field(min_length=1, max_length=500)
+    core_claim: str = Field(default="", min_length=8, max_length=65)
+    position_answer: str = Field(default="", min_length=80, max_length=260)
+    interpretation: str = Field(default="", min_length=1, max_length=700)
     position_fit: Literal["fit", "tension", "unclear"]
     # Legacy fields remain parseable for old stored samples, but are not requested from the model.
     position_reason: str = ""
     ending_target: str = ""
 
+    @model_validator(mode="after")
+    def compose_interpretation(self) -> "StructuredPosition":
+        if self.core_claim and self.position_answer:
+            parts = [
+                f"**{self.core_claim.strip().rstrip('.!?')}**",
+                self.position_answer.strip(),
+            ]
+            self.interpretation = " ".join(part for part in parts if part)
+        elif self.core_claim:
+            raise ValueError("core_claim нельзя задавать без position_answer")
+        return self
+
 
 class StructuredReading(BaseModel):
     model_config = ConfigDict(extra="forbid")
     positions: list[StructuredPosition] = Field(min_length=1, max_length=14)
-    synthesis: str = Field(min_length=1, max_length=700)
+    synthesis_positions: list[str] = Field(default_factory=list, max_length=3)
+    synthesis: str = Field(default="", min_length=1, max_length=900)
     advice: str = Field(min_length=1, max_length=400)
     uncertainties: list[Annotated[str, Field(max_length=180)]] = Field(
         default_factory=list, max_length=2
     )
+
+    def _compose_synthesis(self) -> None:
+        if self.synthesis_positions:
+            if not 2 <= len(self.synthesis_positions) <= 3:
+                raise ValueError("Для синтеза нужно выбрать две или три позиции")
+            by_id = {item.position_id: item for item in self.positions}
+            if len(set(self.synthesis_positions)) != len(self.synthesis_positions) or any(
+                item not in by_id for item in self.synthesis_positions
+            ):
+                raise ValueError("Синтез ссылается на повторную или неизвестную позицию")
+            themes = [by_id[item].core_claim for item in self.synthesis_positions]
+            if all(themes):
+                if len(themes) == 2:
+                    self.synthesis = (
+                        f"В раскладе соседствуют темы «{themes[0]}» и «{themes[1]}»."
+                    )
+                else:
+                    self.synthesis = (
+                        f"В раскладе соседствуют темы «{themes[0]}», «{themes[1]}» "
+                        f"и «{themes[2]}»."
+                    )
+    @model_validator(mode="after")
+    def compose_synthesis(self) -> "StructuredReading":
+        self._compose_synthesis()
+        return self
 
 
 def build_reading_facts(
@@ -366,6 +506,7 @@ def build_reading_facts(
                 "position_focus": (
                     position.get("reading_focus") or position.get("meaning") or position["title"]
                 ),
+                "response_contract": _position_response_contract(position["title"]),
                 "card_id": card["id"],
                 "card_name": card["name_ru"],
                 "orientation": "reversed" if reversed_card else "upright",
@@ -453,17 +594,17 @@ def _response_schema(facts: dict, budgets: dict[str, int] | None = None) -> dict
                     "position_id",
                     "card_id",
                     "orientation",
-                    "interpretation",
+                    "position_answer",
                     "position_fit",
                 ],
                 "properties": {
                     "position_id": {"type": "string", "enum": [position["position_id"]]},
                     "card_id": {"type": "string", "enum": [position["card_id"]]},
                     "orientation": {"type": "string", "enum": [position["orientation"]]},
-                    "interpretation": {
+                    "position_answer": {
                         "type": "string",
-                        "minLength": 1,
-                        "maxLength": budgets["interpretation_schema"],
+                        "minLength": 80,
+                        "maxLength": 260,
                     },
                     "position_fit": {"type": "string", "enum": ["fit", "tension", "unclear"]},
                 },
@@ -472,7 +613,7 @@ def _response_schema(facts: dict, budgets: dict[str, int] | None = None) -> dict
     return {
         "type": "object",
         "additionalProperties": False,
-        "required": ["positions", "synthesis", "advice"],
+        "required": ["positions", "synthesis_positions", "advice"],
         "properties": {
             "positions": {
                 "type": "array",
@@ -480,10 +621,15 @@ def _response_schema(facts: dict, budgets: dict[str, int] | None = None) -> dict
                 "maxItems": len(positions),
                 "items": {"oneOf": position_schemas},
             },
-            "synthesis": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": budgets["synthesis_schema"],
+            "synthesis_positions": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 3,
+                "uniqueItems": True,
+                "items": {
+                    "type": "string",
+                    "enum": [item["position_id"] for item in positions],
+                },
             },
             "advice": {
                 "type": "string",
@@ -526,7 +672,7 @@ def render_reading(
                 "",
                 f"{fact['position_n']}. {fact['position_title']}",
                 f"{fact['card_name']} ({orientation})",
-                answer.interpretation.strip(),
+                re.sub(r"\*\*(.+?)\*\*", r"\1", answer.interpretation.strip()),
             ]
         )
         if fact.get("art_line"):
@@ -581,6 +727,22 @@ def _keep_complete_sentence(value: str, fallback: str) -> tuple[str, bool]:
     if boundaries:
         return value[: boundaries[-1].end()].strip(), True
     return fallback, True
+
+
+def validate_position_completeness(value: str) -> list[str]:
+    """Reject a bare thesis/fragment before it can silently become a placeholder."""
+    normalized = value.strip()
+    if re.fullmatch(r"\*\*[^*]{3,180}\*\*[.!?…]?", normalized):
+        return [
+            "Трактовка состоит только из выделенного тезиса без объяснения. "
+            "После тезиса добавь минимум два полных предложения о значении карты в этой позиции."
+        ]
+    if not normalized.endswith((".", "!", "?", "…")):
+        return [
+            "Трактовка позиции не заканчивается законченным предложением. "
+            "Сохрани тезис и раскрой его полными фразами."
+        ]
+    return []
 
 
 def sanitize_reading_prose(reading: StructuredReading) -> list[str]:
@@ -693,12 +855,25 @@ def interpret_structured_reading(payload: dict) -> dict:
     max_chars = runtime.get("max_interpretation_chars", get_settings().max_interpretation_chars)
     budgets = _field_budgets()
 
-    # v2 prompt is intentionally short. Counts, motifs, story attribution and
+    # Prompt keeps style guidance separate from code-owned counts, motifs, story attribution and
     # renderer-only fields stay in Python and are not serialized for the model.
     system = (DATA_DIR / "system_prompt_ru.md").read_text(encoding="utf-8").strip()
     system += (
         "\n\nВерни JSON по схеме приложения. Для каждой позиции укажи position_id, card_id, "
-        "orientation, interpretation и position_fit (fit/tension/unclear). "
+        "orientation, position_answer и position_fit (fit/tension/unclear). "
+        "Python сформирует короткий выделенный тезис из первых проверенных keywords карты. "
+        "position_answer — одно или два законченных предложения (80–260 символов): первое "
+        "прямо отвечает response_contract и связывает центральное значение с вопросом; "
+        "второе добавляй только ради отдельного точного нюанса из verified_meaning. "
+        "Если одного полного предложения достаточно, остановись; не добавляй объём ради объёма. "
+        "Не повторяй тезис другими словами и не своди трактовку к словарной подписи. "
+        "Не помещай в эти поля причинную историю, мотивы или новые факты. "
+        "Если verified_meaning перечисляет несколько признаков через двоеточие или точку с "
+        "запятой, сохраняй их как соседние проявления: не добавляй «потому что», «поэтому» или "
+        "«так как», если сама связь прямо не указана. Например, «идея откладывается, мотивация "
+        "гаснет» не означает автоматически, что одно вызвало другое; «благополучие держится "
+        "на чужих ресурсах; независимость под вопросом» лучше передать через точку с запятой, "
+        "а не через «поэтому». Не превращай риск или рекомендацию в причину другого признака. "
         "position_fit — только краткий сигнал для администратора, "
         "а не доказательство корректности. "
         "Ставь fit, если интерпретация отвечает роли позиции, даже если значение карты трудное "
@@ -707,26 +882,68 @@ def interpret_structured_reading(payload: dict) -> dict:
         "с несоответствием позиции. Для препятствия назови конкретную помеху из значения карты "
         "либо прямо скажи, что явного препятствия не видно. Для цели назови направление или "
         "желаемое качество; для совета — практический шаг. "
+        "Для позиции «Что помогает», если значение содержит только слабость или риск, не "
+        "пиши «вам мешает X» и не называй эту слабость ресурсом. Назови конструктивный шаг, "
+        "который поможет нейтрализовать риск: например, замечать чужое влияние, не подавлять "
+        "чувства и принимать решение самостоятельно. Не утверждай, что этот навык уже есть. "
         "В раскладе Да/Нет начни интерпретацию с явного результата: «скорее да», «скорее нет», "
         "«зависит от условий» или «пока неясно». Если yes_no отсутствует или равен maybe, "
         "не давай категоричного ответа. У перевёрнутой карты yes_no не является надёжным "
         "сигналом полярности: допускается только осторожный вероятностный вывод. "
         "Не добавляй position_reason, ending_target или список неопределённостей. "
-        "Синтез только сопоставляет темы или контрасты. Не строй причинную или временную цепочку "
-        "между позициями, не пиши «путь от… к…», «переход к…», «позволит», «чтобы получить» "
-        "и не утверждай, что одна карта вызывает результат другой. Предпочтительный формат: "
-        "«В раскладе соседствуют темы X и Y. Отдельно заметна тема Z». "
+        "Вместо свободного текста синтеза верни synthesis_positions: выбери ровно 2–3 "
+        "position_id из этого расклада, чьи центральные значения лучше всего отражают его темы. "
+        "Не создавай новые формулировки, причины или выводы: Python соберёт синтез из проверенных "
+        "ключевых слов выбранных карт. "
         "Не меняй порядок и идентификаторы. "
+        "Для каждой позиции одновременно соблюдай три опоры: вопрос пользователя, точная роль "
+        "позиции и проверенное значение карты. Первое предложение должно верно передавать "
+        "verified_meaning; дальнейшее раскрытие не может подменять его соседним или более узким "
+        "сюжетом. Вопрос пользователя задаёт предмет трактовки: например, если вопрос об обучении, "
+        "месячные позиции должны описывать этапы или состояния именно подхода к обучению. "
+        "Поле response_contract задаёт обязательную функцию позиции: первое предложение должно "
+        "дать именно такой ответ, а не только пересказать значение карты. "
+        "В описательных позициях не заменяй ответ советом; рекомендации оставляй для advice, "
+        "кроме позиций, прямо сформулированных как совет или следующий шаг. Не утверждай, что "
+        "событие уже произошло или обязательно произойдёт: символическая тема не является "
+        "подтверждённым фактом. "
+        "Не пиши телеграфно, но и не растягивай текст. position_answer — одно или два "
+        "законченных предложения; второе добавляй только ради отдельного нюанса, прямо "
+        "подтверждённого значением карты. Не повторяй одну мысль. "
+        "Не выдумывай конкретные события, людей, причины, мотивы или обстоятельства. "
+        "Вероятностные слова не делают выдуманную деталь допустимой: не приписывай прошлому "
+        "пользователя конкретные поступки или последствия, если их нет во входных данных. "
+        "В позиции «Прошлое» описывай возможный контекст карты, а не доказанную причину "
+        "настоящего: «могла проявляться рутина» точнее, чем «процесс застревал и создал "
+        "нынешнюю проблему». В позиции «Будущее» говори о тенденции, не о гарантированном "
+        "событии. "
+        "Не превращай соседние элементы verified_meaning или keywords в причину и следствие: "
+        "если карта перечисляет задержки и разочарование, это параллельные признаки, а не "
+        "доказательство, что одно вызвало другое. Не связывай их словами «из-за», «так как», "
+        "«потому что» или «поэтому», если сама формулировка значения прямо не задаёт причину. "
+        "Если карта перечисляет новости, поездки и быстрые решения, можно сказать: "
+        "«возможен более быстрый темп, сопровождаемый новостями и быстрыми решениями»; "
+        "не превращай их в обязательные действия пользователя. "
+        "Не превращай ключевое слово в установленный факт о пользователе: если «недостаток "
+        "предусмотрительности» есть только в keywords, но не в verified_meaning, не утверждай, "
+        "что пользователь именно так поступал; опирайся на основное значение карты. "
+        "Не связывай значение карты с конкретной причиной фразами «что создало напряжение», "
+        "«из-за этого», «ключ к успеху лежит в», «путь к результату»; не обещай «вас ждёт "
+        "прорыв» или что неясности обязательно прояснятся. Опиши символическую тенденцию "
+        "без выдуманной истории и гарантии. "
+        "Не используй категоричное «произойдёт/станет» там, где карта даёт только тенденцию. "
+        "Никакой Markdown/HTML-разметки в этих трёх полях. "
         f"Ориентиры длины: позиция {budgets['interpretation_target']}, "
-        f"синтез {budgets['synthesis_target']}, совет {budgets['advice_target']} символов."
+        f"совет {budgets['advice_target']} символов."
     )
     if payload.get("personalization_enabled"):
         system += (
             "\nПерсональная история — только добровольно включённый контекст предпочтений. "
             "Она не является доказательством, не предсказывает исход и не должна менять "
-            "значения карт или факты текущего расклада. Используй её лишь для мягкой настройки "
-            "тона и уровня практической конкретики. Не утверждай, что прошлые расклады "
-            "подтверждают нынешний."
+            "значения карт или факты текущего расклада. Повторяющаяся широкая тема может помочь "
+            "сохранить контекст разговора, а оценки — мягко настроить тон и практическую подачу. "
+            "Не выводи из истории биографические факты, не переноси прошлые трактовки и не "
+            "утверждай, что прошлые расклады подтверждают нынешний."
         )
     writer_facts = {
         "spread_title": facts["spread_title"],
@@ -737,9 +954,12 @@ def interpret_structured_reading(payload: dict) -> dict:
                 "position_n": item["position_n"],
                 "position_title": item["position_title"],
                 "position_focus": item["position_focus"],
+                "response_contract": item["response_contract"],
                 "card_id": item["card_id"],
                 "card_name": item["card_name"],
                 "orientation": item["orientation"],
+                "verified_meaning": item["meaning"],
+                "verified_keywords": item["keywords"],
                 "model_context": item["model_context"],
                 **({"yes_no": item["yes_no"]} if item.get("yes_no") else {}),
             }
@@ -780,12 +1000,14 @@ def interpret_structured_reading(payload: dict) -> dict:
                 "not_provided": "оценка не оставлена",
             }.get(entry.get("feedback", "not_provided"), "оценка не оставлена")
             history_lines.append(
-                f"{entry.get('date', '')}: {entry.get('spread', 'расклад')}; "
+                f"{entry.get('date', '')}: тема {entry.get('topic', 'не указана')}; "
+                f"{entry.get('spread', 'расклад')}; "
                 f"карты: {', '.join(card_names)}; обратная связь: {rating}."
             )
         user += (
             "\n\nДобровольно сохранённый краткий контекст прошлых раскладов "
-            "(не использовать как доказательство и не переносить прошлые выводы):\n"
+            "(широкая тема, схема, карты и самооценка; не использовать как доказательство "
+            "и не переносить прошлые выводы):\n"
             + "\n".join(history_lines)
         )
     hint = str(payload.get("hint", "")).strip()
@@ -798,11 +1020,20 @@ def interpret_structured_reading(payload: dict) -> dict:
     from app.services.ollama import OllamaClient
 
     client = OllamaClient(runtime)
+    writer_messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
     raw = client.chat(
-        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        writer_messages,
         schema=_response_schema(facts, budgets),
     )
     raw_model_responses = [raw]
+    writer_trace = (
+        [{"model": runtime.get("ollama_chat_model"), "messages": writer_messages, "response": raw}]
+        if runtime.get("capture_audit_trace")
+        else []
+    )
     reading = StructuredReading.model_validate_json(raw)
     expected = [
         (item["position_id"], item["card_id"], item["orientation"]) for item in facts["positions"]
@@ -810,6 +1041,15 @@ def interpret_structured_reading(payload: dict) -> dict:
     actual = [(item.position_id, item.card_id, item.orientation) for item in reading.positions]
     if actual != expected:
         raise ValueError("Модель изменила порядок, карту или ориентацию позиции")
+    composition_facts = {item["position_id"]: item for item in facts["positions"]}
+    for answer in reading.positions:
+        if answer.position_answer.strip():
+            card_facts = composition_facts[answer.position_id]
+            answer.core_claim = _core_claim_from_keywords(
+                card_facts["keywords"], card_facts["card_name"]
+            )
+            answer.interpretation = f"**{answer.core_claim}** {answer.position_answer.strip()}"
+    reading._compose_synthesis()
 
     def prose_fields(value: StructuredReading) -> dict[str, str]:
         return {
@@ -834,8 +1074,10 @@ def interpret_structured_reading(payload: dict) -> dict:
     audit_metrics: list[dict] = []
     audit_attempts = 0
     audit_failures: list[str] = []
+    audit_trace: list[dict] = []
+    repair_trace: list[dict] = []
 
-    def independent_audit(value: StructuredReading) -> dict[str, list[str]]:
+    def independent_audit(value: StructuredReading) -> dict[str, list[dict]]:
         """Use a separate model as a semantic critic; deterministic rules remain authoritative."""
         nonlocal audit_attempts
         writer_model = str(
@@ -861,7 +1103,15 @@ def interpret_structured_reading(payload: dict) -> dict:
                     "items": {
                         "type": "object",
                         "additionalProperties": False,
-                        "required": ["field", "kind", "excerpt", "reason"],
+                        "required": [
+                            "field",
+                            "kind",
+                            "confidence",
+                            "excerpt",
+                            "basis",
+                            "reason",
+                            "suggested_rewrite",
+                        ],
                         "properties": {
                             "field": {"type": "string", "enum": field_keys},
                             "kind": {
@@ -875,8 +1125,11 @@ def interpret_structured_reading(payload: dict) -> dict:
                                     "other",
                                 ],
                             },
+                            "confidence": {"type": "string", "enum": ["high", "medium"]},
                             "excerpt": {"type": "string", "maxLength": 220},
+                            "basis": {"type": "string", "maxLength": 220},
                             "reason": {"type": "string", "maxLength": 360},
+                            "suggested_rewrite": {"type": "string", "maxLength": 700},
                         },
                     },
                 }
@@ -890,19 +1143,51 @@ def interpret_structured_reading(payload: dict) -> dict:
                     "field": f"position_{item.position_id}",
                     "position": facts_by_id[item.position_id]["position_title"],
                     "position_focus": facts_by_id[item.position_id]["position_focus"],
+                    "response_contract": facts_by_id[item.position_id]["response_contract"],
                     "card": facts_by_id[item.position_id]["card_name"],
                     "orientation": facts_by_id[item.position_id]["orientation"],
-                    "meaning": facts_by_id[item.position_id]["meaning"],
+                    "verified_meaning": facts_by_id[item.position_id]["meaning"],
+                    "verified_keywords": facts_by_id[item.position_id]["keywords"],
                     "interpretation": item.interpretation,
                 }
                 for item in value.positions
             ],
             "synthesis": value.synthesis,
             "advice": value.advice,
+            "story_evidence": [
+                {
+                    "card_id": item["card_id"],
+                    "card_name": item["card_name"],
+                    "novel": item.get("novel"),
+                    "scene_attribution": item.get("scene"),
+                    "verified_facts": [
+                        {
+                            "fact": fact.get("fact_ru"),
+                            "scope": fact.get("interpretive_scope_ru"),
+                        }
+                        for fact in item.get("facts", [])
+                    ],
+                }
+                for item in story_layer.get("cards", [])
+            ],
             "instructions": (
-                "Проведи независимую смысловую проверку. Для КАЖДОЙ позиции проверь, "
-                "отвечает ли текст именно её вопросу, соответствует ли точному значению "
-                "карты и ориентации. Перевёрнутая карта сама по себе не означает негатив: "
+                "Проведи строгую независимую редакторскую проверку КАЖДОЙ позиции, не пропускай "
+                "сомнительные утверждения только потому, что они звучат правдоподобно. Сопоставь "
+                "вопрос, роль позиции, verified_meaning, verified_keywords и трактовку. Вопрос "
+                "задаёт тему, но НЕ подтверждает биографические факты, поступки, причины или "
+                "события. Для каждого замечания приведи точную цитату из трактовки "
+                "и дословную опору из verified_meaning, verified_keywords, response_contract "
+                "или position_focus. В excerpt цитируй минимальную неподтверждённую часть, "
+                "а не всё предложение, если большая его часть прямо следует из значения карты. "
+                "confidence=high — прямое противоречие, конкретный выдуманный факт или уверенное "
+                "обещание; confidence=medium — неподтверждённое развитие смысла, лишняя причина, "
+                "предполагаемый мотив или конкретизация, которая не следует из карты. "
+                "Не нужно объявлять ошибкой осторожную символическую интерпретацию, которая "
+                "действительно следует из значения карты. "
+                "Не считай допустимую символическую конкретизацию ошибкой только потому, "
+                "что она не повторяет слова meaning дословно. Расширение допустимо, если оно "
+                "сохраняет центральный смысл и не выдаёт предположение за установленный факт. "
+                "Перевёрнутая карта сама по себе не означает негатив: "
                 "в позиции «Что порадует?» найди конкретную пользу/облегчение/удовлетворение, "
                 "а не просто перечисление усталости, страха или сомнений. В позиции «Что "
                 "огорчит?» не выдумывай негатив у поддерживающей карты. Не требуй буквального "
@@ -911,10 +1196,99 @@ def interpret_structured_reading(payload: dict) -> dict:
                 "снизить давление, отдохнуть или восстановить силы, считай это валидной "
                 "положительной стороной, а не утверждением, будто сама усталость приятна. "
                 "Не отвергай такую трактовку только из-за упоминания негативного состояния. "
-                "Проверяй фактические утверждения, масти/ранги/числа и причинные выводы. "
-                "Не отмечай стиль, длину или отсутствие оптимизма как ошибку. Возвращай "
-                "только конкретные исправимые ошибки с короткой цитатой; если сомневаешься, "
-                "не добавляй замечание. Ничего не переписывай."
+                "В позиции «Что порадует?» для карты выбора и равновесия допустимая польза — "
+                "спокойствие, пауза и возможность взвесить варианты без спешки; не требуй, "
+                "чтобы карта обещала лёгкое решение. В позиции «Что огорчит?» давление, "
+                "потеря контроля или конфликт могут прямо соответствовать роли; в позиции "
+                "«Что начнётся?» начало дисбаланса или спешки тоже может отвечать роли. "
+                "Не отмечай смысловое совпадение как mismatch только потому, что значение "
+                "карты неприятное или предупреждающее. "
+                "Отдельно проверяй: 1) не превращает ли трактовка символ карты в утверждение, "
+                "что пользователь действительно что-то сделал или пережил; 2) не добавляет ли "
+                "причину/последствие, которых нет в значении; 3) не обещает ли будущее; 4) не "
+                "подменяет ли предмет вопроса общим советом; 5) не искажает ли ориентацию и "
+                "центральное значение. Примеры замечаний: «что создало напряжение в подготовке» "
+                "— неподтверждённое последствие; «ключ к успеху лежит в тишине» — выдуманная "
+                "причинная формула; «вас ждёт прорыв» — обещание результата. Маркеры «может», "
+                "«вероятно» и «возможно» сами по себе не оправдывают выдуманные детали. "
+                "В позиции «Прошлое» не принимай утверждения в прошедшем времени о том, что "
+                "пользователь или его проект точно пережил, сделал или развивал, за факт: если "
+                "этого нет во входных данных, трактовка должна говорить о возможном контексте "
+                "карты, а не о подтверждённой биографии. Для позиции «Что мешает» допустимо "
+                "прямо сказать «явного препятствия не видно», если карта поддерживающая; не "
+                "добавляй к этому причинное объяснение или обещание успеха. Для позиции «Что "
+                "помогает» допустим конструктивный шаг, прямо вытекающий из риска карты, но не "
+                "выдавай его за уже имеющееся качество человека. В позициях «Итог», «Результат» "
+                "и «Перспектива» описывай вероятный результат, не заменяй его повелительным "
+                "советом («выстройте», «возьмите руководство»). Для описательных месячных "
+                "позиций также не подменяй состояние месяца инструкцией к действию. "
+                "Causal overreach отмечай, когда причина или следствие не подтверждены входными "
+                "данными; не путай это с кратким объяснением, которое прямо содержится в meaning. "
+                "Не помечай как unsupported требование или нюанс, если он прямо следует из "
+                "meaning: например, «важно успевать за темпом» и «требует умения успевать за "
+                "темпом» — один и тот же смысл; «события ускоряются» и «события ускорятся» "
+                "тоже равнозначны. Это не новая причинная связь. Не выдавай "
+                "обычную переформулировку проверенного значения за выдуманное следствие. "
+                "Также не считай «работа/процесс мог превращаться в рутину» ошибкой, если "
+                "verified_meaning прямо говорит, что работа превращается в рутину: описание "
+                "возможного прошлого контекста не утверждает, что он доказанно вызвал настоящее. "
+                "Если verified_meaning прямо упоминает быстрые решения, их осторожное упоминание "
+                "как одного из возможных проявлений ускорения не является выдумкой; отмечай "
+                "только если трактовка превращает вариант в обязательное событие. "
+                "Если verified_meaning перечисляет два признака через «и», точку с запятой или "
+                "запятую, считай их параллельными проявлениями, а не причинной цепочкой. "
+                "Не отмечай как ошибку простое повторение обоих признаков; отмечай только если "
+                "трактовка добавляет причинный союз или новую причину, которой нет в значении. "
+                "Учитывай смысловую эквивалентность, а не только одинаковые глаголы: если meaning "
+                "говорит «человек не замечает то, что ему предлагают», фраза «усталость мешает "
+                "заметить предложения» передаёт ту же связь и не является новой причинностью. "
+                "Если meaning прямо называет холодность, критику или замкнутость защитой от боли, "
+                "а роль позиции — «Пересечение» или «Что мешает», допустимо назвать эти проявления "
+                "препятствием открытому взаимодействию: это ответ на функцию позиции, а не новый "
+                "психологический механизм. Не добавляй только отсутствующие в meaning причины "
+                "самой холодности или критики. "
+                "Для позиции «Что помогает» с картой, в значении которой нет позитивной опоры, "
+                "допустим конструктивный ответ о том, какое действие нейтрализует риск; не считай "
+                "ошибкой формулировку «поможет замечать чужое влияние, не подавлять чувства и "
+                "принимать решение самостоятельно». Но прямое «вам мешает X» в этой позиции — "
+                "несоответствие роли. "
+                "Не помечай как ошибку нейтральную формулировку «возможен более быстрый темп, "
+                "сопровождаемый новостями и быстрыми решениями», если эти признаки прямо "
+                "перечислены в verified_meaning; отмечай только превращение их в обязательное "
+                "действие пользователя или причинную цепочку. "
+                "Например, если meaning говорит «нетерпение и вспыльчивость; начатое бросается "
+                "на полпути», фраза «возможны нетерпение и вспыльчивость, а начатое может "
+                "остаться незавершённым» сохраняет два параллельных проявления; «вспыльчивость "
+                "приведёт к тому, что начатое бросят» добавляет причинную связь. "
+                "Для перевёрнутой Смерти формулировка «если продолжать цепляться за старое, "
+                "кризис может затянуться» прямо соответствует verified_meaning («кризис "
+                "затягивается, потому что от старого не отказываются») и не является "
+                "неподтверждённым условием. Для перевёрнутой Шестёрки Подсвечников значение "
+                "«риск зазнайства» не подтверждает отдельный психологический механизм вроде "
+                "«самолюбие мешает увидеть реальную картину успеха»; такую причинную трактовку "
+                "следует отмечать. "
+                "Position mismatch отмечай только если текст не отвечает роли позиции или прямо "
+                "ей противоречит; второстепенный совет не делает описание несовместимым. "
+                "Если вопрос касается конкретной сферы или изменения во времени, учитывай её при "
+                "оценке всех позиций. В месячном раскладе краткий практический нюанс допустим, "
+                "но не должен полностью заменять описание темы месяца в заданной сфере. "
+                "Wrong card meaning отмечай, только если искажено центральное значение или "
+                "выбран смысл, противоречащий verified meaning; не требуй одного-единственного "
+                "синонима. Для карточной сюжетной информации учитывай story_evidence: "
+                "scene_attribution "
+                "показывает только атрибуцию изображения в колоде, а не доказанный факт романа; "
+                "конкретный сюжетный факт подтверждён только если он есть в verified_facts. "
+                "Не отмечай стиль, длину или отсутствие оптимизма как ошибку. Проверь каждую "
+                "позицию отдельно; если конкретная фраза выходит за пределы данных, верни её "
+                "как unsupported_claim или causal_overreach с confidence=medium/high, а не "
+                "пропускай. Если после проверки нарушения действительно нет, верни пустой список. "
+                "Для каждого найденного нарушения обязательно дай suggested_rewrite — ПОЛНЫЙ "
+                "исправленный текст всего поля, а не отдельный фрагмент. Для position_* сохрани "
+                "короткий тезис **...** и одно или два законченных предложения; "
+                "исправь все отмеченные "
+                "причины, факты, мотивы и несоответствия, не добавляя новых. Для synthesis и "
+                "advice верни полное исправленное поле. Если безопасно исправить нельзя, "
+                "верни пустую строку. Не переписывай поле, если нарушений нет."
             ),
         }
         audit_runtime = {
@@ -926,6 +1300,13 @@ def interpret_structured_reading(payload: dict) -> dict:
             ),
         }
         auditor = OllamaClient(audit_runtime)
+        audit_stage = (
+            "initial"
+            if audit_attempts == 0
+            else "post_repair"
+            if audit_attempts == 1
+            else "final_check"
+        )
         try:
             audit_attempts += 1
             raw_audit = auditor.chat(
@@ -933,9 +1314,11 @@ def interpret_structured_reading(payload: dict) -> dict:
                     {
                         "role": "system",
                         "content": (
-                            "Ты независимый строгий редактор таро-трактовок. "
-                            "Сверяй смысл с переданными позициями и проверенными значениями. "
-                            "Не подменяй символическую интерпретацию буквальным фактом. "
+                            "Ты независимый редактор таро-трактовок. Ищи только подтверждаемые "
+                            "смысловые ошибки, а не различия в стиле или формулировках. "
+                            "Сверяй смысл с вопросом, ролью позиции и проверенным значением карты. "
+                            "Не подменяй символическую интерпретацию буквальным фактом и не "
+                            "объявляй допустимое символическое развитие значения ошибкой. "
                             "Верни JSON строго по схеме."
                         ),
                     },
@@ -949,27 +1332,147 @@ def interpret_structured_reading(payload: dict) -> dict:
             parsed = json.loads(raw_audit)
             if not isinstance(parsed.get("issues"), list):
                 raise ValueError("Аудитор вернул некорректный список замечаний")
-            grouped: dict[str, list[str]] = {}
+            if runtime.get("capture_audit_trace"):
+                audit_trace.append(
+                    {
+                        "stage": audit_stage,
+                        "model": audit_model,
+                        "system_prompt": (
+                            "Ты независимый редактор таро-трактовок. Ищи только подтверждаемые "
+                            "смысловые ошибки, а не различия в стиле или формулировках. "
+                            "Сверяй смысл с вопросом, ролью позиции и проверенным значением карты. "
+                            "Не подменяй символическую интерпретацию буквальным фактом и не "
+                            "объявляй допустимое символическое развитие значения ошибкой. "
+                            "Верни JSON строго по схеме."
+                        ),
+                        "input": audit_input,
+                        "response": parsed,
+                    }
+                )
+            grouped: dict[str, list[dict]] = {}
             for issue in parsed["issues"]:
                 field = issue.get("field")
                 if field not in field_keys:
                     continue
-                message = (
-                    f"Независимый аудит [{issue.get('kind', 'other')}]: "
-                    f"{issue.get('excerpt', '')} — {issue.get('reason', 'проверь смысл')}"
+                excerpt = str(issue.get("excerpt", "")).strip()
+                basis = str(issue.get("basis", "")).strip()
+                field_text = prose_fields(value).get(field, "")
+                if not excerpt or excerpt not in field_text:
+                    continue
+                if issue.get("kind") == "causal_overreach" and field.startswith("position_"):
+                    position_id = field.removeprefix("position_")
+                    verified_meaning = facts_by_id.get(position_id, {}).get("meaning", "")
+                    if _is_supported_parallel_phrase(excerpt, verified_meaning):
+                        continue
+                source_rows = [
+                    item
+                    for item in facts["positions"]
+                    if field == f"position_{item['position_id']}"
+                ]
+                source_text = " ".join(
+                    source
+                    for item in source_rows
+                    for source in [
+                        item["meaning"],
+                        item["position_focus"],
+                        item["response_contract"],
+                        *item["keywords"],
+                    ]
                 )
+                if issue.get("kind") in {
+                    "wrong_card_meaning",
+                    "position_mismatch",
+                    "orientation_conflict",
+                } and (not basis or basis not in source_text):
+                    continue
+                message = {
+                    "confidence": issue.get("confidence", "medium"),
+                    "kind": issue.get("kind", "other"),
+                    "excerpt": excerpt,
+                    "basis": basis,
+                    "reason": issue.get("reason", "проверь смысл"),
+                    "suggested_rewrite": str(issue.get("suggested_rewrite", "")).strip(),
+                }
                 grouped.setdefault(field, []).append(message)
             audit_metrics.extend(auditor.call_metrics)
             return grouped
         except Exception as exc:
             audit_metrics.extend(auditor.call_metrics)
             audit_failures.append(f"Независимый смысловой аудит не выполнен: {str(exc)[:180]}")
+            if runtime.get("capture_audit_trace"):
+                audit_trace.append(
+                    {"stage": audit_stage, "model": audit_model, "error": str(exc)[:300]}
+                )
             return {}
 
     position_id_by_key = {
         f"pos_{item['position_n']}": item["position_id"] for item in facts["positions"]
     }
     facts_by_id = {item["position_id"]: item for item in facts["positions"]}
+
+    def merge_deterministic_causal_issues(
+        issues: dict[str, list[dict]], value: StructuredReading
+    ) -> dict[str, list[dict]]:
+        answers = [
+            item.model_dump(
+                exclude={"position_reason", "ending_target", "core_claim", "position_answer"},
+                exclude_defaults=True,
+            )
+            for item in value.positions
+        ]
+        for causal_issue in validate_position_causal_claims(answers, facts):
+            key = f"position_{causal_issue['position_id']}"
+            message = {
+                "confidence": "high",
+                "kind": "causal_overreach",
+                "excerpt": causal_issue["excerpt"],
+                "basis": causal_issue["meaning"],
+                "reason": causal_issue["reason"],
+            }
+            existing = issues.setdefault(key, [])
+            if not any(item.get("excerpt") == message["excerpt"] for item in existing):
+                existing.append(message)
+        return issues
+
+    def apply_critic_rewrites(
+        issues: dict[str, list[dict]],
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Apply only complete, unambiguous critic rewrites; the final audit remains mandatory."""
+        before_fields = prose_fields(reading)
+        applied: dict[str, str] = {}
+        positions_by_id = {item.position_id: item for item in reading.positions}
+        for key, messages in issues.items():
+            suggestions = {
+                str(item.get("suggested_rewrite", "")).strip()
+                for item in messages
+                if str(item.get("suggested_rewrite", "")).strip()
+            }
+            if len(suggestions) != 1:
+                continue
+            candidate = next(iter(suggestions))
+            if candidate == before_fields.get(key, "") or len(candidate) > field_schema_limit(key):
+                continue
+            if key.startswith("position_"):
+                position_id = key.removeprefix("position_")
+                if position_id not in positions_by_id:
+                    continue
+                if not re.match(r"^\*\*[^*]{3,180}\*\*\s+", candidate):
+                    continue
+                if validate_position_completeness(candidate):
+                    continue
+                positions_by_id[position_id].interpretation = candidate
+            elif key == "synthesis":
+                if not candidate.endswith((".", "!", "?", "…")):
+                    continue
+                reading.synthesis = candidate
+            elif key == "advice":
+                if not candidate.endswith((".", "!", "?", "…")):
+                    continue
+                reading.advice = candidate
+            else:
+                continue
+            applied[key] = candidate
+        return applied, {key: before_fields[key] for key in applied}
 
     def reference_validation(value: StructuredReading) -> list[dict]:
         answers_by_key = {
@@ -1004,6 +1507,8 @@ def interpret_structured_reading(payload: dict) -> dict:
         )
     for key, value in initial_fields.items():
         field_messages = field_issues(value)
+        if key.startswith("position_"):
+            field_messages.extend(validate_position_completeness(value))
         field_messages.extend(validate_reading_claims(value, selected_cards))
         field_messages.extend(validate_distribution_claims(value, selected_cards))
         if key == "synthesis":
@@ -1017,7 +1522,15 @@ def interpret_structured_reading(payload: dict) -> dict:
             targeted_issues.setdefault(key, []).extend(field_messages)
             targeted_issues[key] = list(dict.fromkeys(targeted_issues[key]))
     initial_position_answers = [
-        item.model_dump(exclude={"position_reason", "ending_target"}, exclude_defaults=True)
+        item.model_dump(
+            exclude={
+                "position_reason",
+                "ending_target",
+                "core_claim",
+                "position_answer",
+            },
+            exclude_defaults=True,
+        )
         for item in reading.positions
     ]
     for alignment_issue in validate_position_alignment(initial_position_answers, facts):
@@ -1032,9 +1545,20 @@ def interpret_structured_reading(payload: dict) -> dict:
         if matching:
             key = f"position_{matching['position_id']}"
             targeted_issues.setdefault(key, []).append(alignment_issue)
+    for causal_issue in validate_position_causal_claims(initial_position_answers, facts):
+        key = f"position_{causal_issue['position_id']}"
+        targeted_issues.setdefault(key, []).append(causal_issue["reason"])
     initial_audit_issues = independent_audit(reading)
     for key, audit_messages in initial_audit_issues.items():
-        targeted_issues.setdefault(key, []).extend(audit_messages)
+        for audit_message in audit_messages:
+            targeted_issues.setdefault(key, []).append(
+                f"Независимый аудит [{audit_message['kind']}, "
+                f"уверенность {audit_message['confidence']}]: "
+                f"{audit_message['excerpt']} — {audit_message['reason']} "
+                f"(опора: {audit_message['basis']}). "
+                "Вариант исправления проверяющего: "
+                f"{audit_message.get('suggested_rewrite') or 'не предложен'}"
+            )
     for key in list(targeted_issues):
         targeted_issues[key] = list(dict.fromkeys(targeted_issues[key]))
     repair_flags: list[str] = []
@@ -1048,14 +1572,57 @@ def interpret_structured_reading(payload: dict) -> dict:
                 key: {
                     "type": "string",
                     "maxLength": (
-                        500 if key.startswith("position_") else 700 if key == "synthesis" else 400
+                        700 if key.startswith("position_") else 900 if key == "synthesis" else 400
                     ),
                 }
                 for key in targeted_issues
             },
         }
         repair_user = (
-            "Исправь только перечисленные поля, сохранив смысл. Не меняй структуру, "
+            "Исправь только перечисленные поля, сохранив смысл и литературную манеру "
+            "исходной трактовки. "
+            "Сохрани все корректные части исходного текста и исправь только отмеченную ошибку. "
+            "Не добавляй новые причины, мотивы, обстоятельства или предсказания. Первое "
+            "предложение должно отвечать response_contract и сохранять центральное значение "
+            "verified_meaning. Для полей position_* сохрани формат **короткий тезис** + ровно "
+            "два законченных предложения; удали неподтверждённую причину, мотив или деталь, "
+            "не заменяя их новой догадкой. Не сохраняй отмеченную критиком догадку даже в "
+            "условной форме: если отмечен выдуманный страх, мотив или мнение окружающих, "
+            "удали его полностью и вернись к проверенному значению карты (например, «признание "
+            "может не прийти» вместо «вы можете бояться, что окружающие вас не ценят»). "
+            "Не соединяй два перечисленных в meaning признака "
+            "словами «из-за», «так как», «потому что» или «поэтому», если причина прямо не "
+            "указана в meaning; используй нейтральное «и» или «при этом». Если keyword отсутствует "
+            "в verified_meaning, не превращай его в факт о пользователе; лучше используй "
+            "проверенную формулировку значения. Для карты ускорения используй параллельную "
+            "конструкцию «возможен более быстрый темп, сопровождаемый новостями и быстрыми "
+            "решениями», а не требование что-то обязательно сделать. Если критик отметил "
+            "«требуя быстрых решений», замени на «среди возможных проявлений — быстрые "
+            "решения»; не оставляй слова «требует», «нужно», «придётся» или «необходимо» "
+            "рядом с перечислением возможных событий. Если отмечено «самолюбие мешает "
+            "увидеть реальную картину успеха», замени на прямое значение: «есть риск "
+            "зазнайства или показного успеха, а признание может не прийти». Не выдумывай "
+            "психологический механизм. У перевёрнутой Смерти допустимо связать цепляние за "
+            "старое с затягиванием кризиса, поскольку эта причина прямо указана в meaning. "
+            "Для advice достаточно "
+            "одного-двух предложений. "
+            "Не добавляй фразы ради длины. Сохрани начальный короткий тезис **...**, "
+            "если он корректен. "
+            "Если значение содержит несколько признаков через двоеточие или точку с запятой, "
+            "сохрани их как параллельные темы, не связывай словами «поэтому», «так как», "
+            "«из-за этого». Для перевёрнутой Четвёрки Перьев не утверждай, что возвращение "
+            "к рутинным задачам вызывает выгорание или неэффективность: значение говорит о "
+            "завершении паузы/возвращении к делам либо о том, что отдых не восстанавливает силы. "
+            "Передай эти варианты отдельно. Если значение говорит «человек не замечает "
+            "предложения», можно сказать, что апатия мешает их заметить — это тот же смысл. "
+            "В позиции «Пересечение» холодность, критика или замкнутость, прямо названные "
+            "защитой от боли, можно назвать препятствием открытому обмену, не придумывая "
+            "дополнительный мотив. "
+            "Для позиции «Что помогает», если карта не даёт позитивного ресурса, не называй "
+            "негативные признаки помощью и не пиши «вам мешает X»; сформулируй конструктивный "
+            "шаг для нейтрализации риска, например: «Поможет замечать чужое влияние, не "
+            "подавлять чувства и принимать решение самостоятельно». "
+            "Не меняй структуру, "
             "позиции и карты. Не добавляй имена, литературные факты или числовые выводы. "
             "Если данных недостаточно, используй нейтральную формулировку. "
             "Соблюдай лимиты полей из схемы и возвращай только запрошенные ключи.\n"
@@ -1100,12 +1667,132 @@ def interpret_structured_reading(payload: dict) -> dict:
                     reading.synthesis = value.strip()
                 elif key == "advice":
                     reading.advice = value.strip()
+            if runtime.get("capture_audit_trace"):
+                repair_trace.append(
+                    {
+                        "issues": targeted_issues,
+                        "before": {key: initial_fields[key] for key in targeted_issues},
+                        "after": repaired,
+                        "system_prompt": system,
+                        "user_prompt": repair_user,
+                    }
+                )
         except Exception as exc:
             repair_flags.append(f"Точечное исправление не удалось: {str(exc)[:180]}")
 
-    post_repair_audit_issues: dict[str, list[str]] = {}
+    post_repair_audit_issues: dict[str, list[dict]] = {}
     if targeted_issues and not repair_flags:
-        post_repair_audit_issues = independent_audit(reading)
+        post_repair_audit_issues = merge_deterministic_causal_issues(
+            independent_audit(reading), reading
+        )
+
+    # Prefer the critic's complete, independently grounded rewrite when the writer
+    # failed to fix a field. Every applied rewrite is checked again by the critic.
+    if post_repair_audit_issues and not repair_flags:
+        critic_rewrites, critic_before = apply_critic_rewrites(post_repair_audit_issues)
+        if critic_rewrites and runtime.get("capture_audit_trace"):
+            repair_trace.append(
+                {
+                    "stage": "critic_suggested_rewrite",
+                    "issues": post_repair_audit_issues,
+                    "before": critic_before,
+                    "after": critic_rewrites,
+                }
+            )
+        remaining_issues = {
+            key: messages
+            for key, messages in post_repair_audit_issues.items()
+            if key not in critic_rewrites
+        }
+        followup_issues = {
+            key: [
+                f"Независимый аудит [{item['kind']}, уверенность {item['confidence']}]: "
+                f"{item['excerpt']} — {item['reason']} (опора: {item['basis']}). "
+                f"Предложенный вариант: {item.get('suggested_rewrite') or 'не предложен'}"
+                for item in messages
+            ]
+            for key, messages in remaining_issues.items()
+        }
+        if followup_issues:
+            followup_schema = {
+                "type": "object",
+                "additionalProperties": False,
+                "required": list(followup_issues),
+                "properties": {
+                    key: {
+                        "type": "string",
+                        "maxLength": (
+                            700
+                            if key.startswith("position_")
+                            else 900
+                            if key == "synthesis"
+                            else 400
+                        ),
+                    }
+                    for key in followup_issues
+                },
+            }
+            followup_before = {key: prose_fields(reading)[key] for key in followup_issues}
+            followup_user = (
+                "Повторно исправь только перечисленные поля: предыдущая версия всё ещё содержит "
+                "замечания независимого проверяющего. Удали отмеченные неподтверждённые причины, "
+                "мотивы, психологические состояния и причинные связи полностью; не сохраняй их "
+                "даже как предположение. Для позиции «Прошлое» не связывай прошлый контекст с "
+                "настоящим словами «привело к», «из-за этого» и подобными. Если значение карты "
+                "перечисляет параллельные признаки, не соединяй их через «когда» или «поэтому»: "
+                "используй «и», «при этом» или отдельные возможности. Для position_* сохрани "
+                "формат **короткий тезис** + одно или два законченных предложения. "
+                "Сохрани центральное "
+                "значение карты и ответ на роль позиции; не добавляй новых деталей. Верни только "
+                "JSON по схеме.\nЗамечания:\n"
+                + json.dumps(followup_issues, ensure_ascii=False)
+                + "\nТекущие поля:\n"
+                + json.dumps(followup_before, ensure_ascii=False)
+                + "\nИсходные проверенные данные:\n"
+                + json.dumps(writer_facts, ensure_ascii=False, separators=(",", ":"))
+            )
+            try:
+                calls += 1
+                followup_raw = client.chat(
+                    [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": followup_user},
+                    ],
+                    schema=followup_schema,
+                )
+                raw_model_responses.append(followup_raw)
+                followup_repaired = json.loads(followup_raw)
+                if set(followup_repaired) != set(followup_issues) or not all(
+                    isinstance(value, str) and value.strip()
+                    for value in followup_repaired.values()
+                ):
+                    raise ValueError("Повторный repair вернул неполный набор полей")
+                positions_by_id = {item.position_id: item for item in reading.positions}
+                for key, value in followup_repaired.items():
+                    if key.startswith("position_"):
+                        position_id = key.removeprefix("position_")
+                        positions_by_id[position_id].interpretation = value.strip()
+                    elif key == "synthesis":
+                        reading.synthesis = value.strip()
+                    elif key == "advice":
+                        reading.advice = value.strip()
+                if runtime.get("capture_audit_trace"):
+                    repair_trace.append(
+                        {
+                            "stage": "follow_up",
+                            "issues": followup_issues,
+                            "before": followup_before,
+                            "after": followup_repaired,
+                            "system_prompt": system,
+                            "user_prompt": followup_user,
+                        }
+                    )
+            except Exception as exc:
+                repair_flags.append(f"Повторное точечное исправление не удалось: {str(exc)[:180]}")
+        if not repair_flags:
+            post_repair_audit_issues = merge_deterministic_causal_issues(
+                independent_audit(reading), reading
+            )
 
     prose_safety_flags = sanitize_reading_prose(reading)
     final_fields = prose_fields(reading)
@@ -1141,6 +1828,21 @@ def interpret_structured_reading(payload: dict) -> dict:
         add_flag(validation_issue["severity"], code, where, detail, message)
 
     for key, value in final_fields.items():
+        if key.startswith("position_"):
+            if value.strip() == "Интерпретация позиции требует уточнения.":
+                detail = (
+                    "Модель не смогла дать законченную трактовку позиции даже после repair; "
+                    "нужна ручная переработка."
+                )
+                add_flag("blocker", "incomplete_interpretation", key, detail, detail)
+            for completeness_issue in validate_position_completeness(value):
+                add_flag(
+                    "blocker",
+                    "incomplete_interpretation",
+                    key,
+                    completeness_issue,
+                    completeness_issue,
+                )
         for story_issue in validate_story_draft(value, story_layer):
             add_flag("blocker", "unsupported_story_name", key, story_issue, story_issue)
         claim_flags = validate_reading_claims(value, selected_cards)
@@ -1148,29 +1850,57 @@ def interpret_structured_reading(payload: dict) -> dict:
         for claim_issue in claim_flags:
             add_flag("review", "card_distribution_claim", key, claim_issue, claim_issue)
     for synthesis_issue in validate_synthesis_claims(reading.synthesis):
-        add_flag("review", "synthesis_causality", "synthesis", synthesis_issue, synthesis_issue)
+        add_flag("blocker", "synthesis_causality", "synthesis", synthesis_issue, synthesis_issue)
     for repair_issue in repair_flags:
-        add_flag("review", "repair_issue", "root", repair_issue, repair_issue)
+        # A failed repair means at least one blocker/review finding from the
+        # initial validation remains unresolved. Do not silently downgrade it
+        # to a manual-review note that the send path may overlook.
+        add_flag("blocker", "repair_issue", "root", repair_issue, repair_issue)
     for audit_failure in audit_failures:
         add_flag("blocker", "independent_audit_unavailable", "root", audit_failure, audit_failure)
     for key, audit_messages in post_repair_audit_issues.items():
-        for audit_issue_text in audit_messages:
-            add_flag(
-                "blocker",
-                "independent_audit_unresolved",
-                key,
-                audit_issue_text,
-                audit_issue_text,
+        for audit_issue in audit_messages:
+            audit_issue_text = (
+                f"Независимый аудит [{audit_issue['kind']}]: {audit_issue['excerpt']} — "
+                f"{audit_issue['reason']} (опора: {audit_issue['basis']})"
             )
+            severity = "blocker" if audit_issue["confidence"] == "high" else "review"
+            code = (
+                "independent_audit_unresolved"
+                if severity == "blocker"
+                else "independent_audit_review"
+            )
+            add_flag(severity, code, key, audit_issue_text, audit_issue_text)
     for safety_issue in prose_safety_flags:
-        add_flag("review", "prose_sanitized", "root", safety_issue, safety_issue)
+        severity = (
+            "blocker"
+            if "Интерпретация позиции требует уточнения" in safety_issue
+            else "review"
+        )
+        add_flag(severity, "prose_sanitized", "root", safety_issue, safety_issue)
     position_answers = [
-        item.model_dump(exclude={"position_reason", "ending_target"}, exclude_defaults=True)
+        item.model_dump(
+            exclude={
+                "position_reason",
+                "ending_target",
+                "core_claim",
+                "position_answer",
+            },
+            exclude_defaults=True,
+        )
         for item in reading.positions
     ]
     for alignment_issue in validate_position_alignment(position_answers, facts):
         severity = "blocker" if "описывает только трудность" in alignment_issue else "review"
         add_flag(severity, "position_alignment", "positions", alignment_issue, alignment_issue)
+    for causal_issue in validate_position_causal_claims(position_answers, facts):
+        add_flag(
+            "blocker",
+            "position_causality",
+            f"position_{causal_issue['position_id']}",
+            causal_issue["excerpt"],
+            causal_issue["reason"],
+        )
     for story_layer_issue in validate_story_layer(story_layer, selected_cards):
         if (
             "пока нет отдельного проверенного факта" in story_layer_issue
@@ -1215,7 +1945,15 @@ def interpret_structured_reading(payload: dict) -> dict:
         "structured": reading.model_dump(
             exclude={
                 "uncertainties": True,
-                "positions": {"__all__": {"position_reason", "ending_target"}},
+                "synthesis_positions": True,
+                "positions": {
+                    "__all__": {
+                        "position_reason",
+                        "ending_target",
+                        "core_claim",
+                        "position_answer",
+                    }
+                },
             },
             exclude_defaults=True,
         ),
@@ -1235,4 +1973,13 @@ def interpret_structured_reading(payload: dict) -> dict:
         },
         "retrieval": "not_used_card_ids_are_known",
         "raw_model_responses": raw_model_responses,
+        **(
+            {
+                "writer_trace": writer_trace,
+                "audit_trace": audit_trace,
+                "repair_trace": repair_trace,
+            }
+            if runtime.get("capture_audit_trace")
+            else {}
+        ),
     }

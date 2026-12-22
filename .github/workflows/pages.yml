@@ -1,20 +1,22 @@
 name: Publish static Telegram Mini App
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
 
 concurrency:
   group: pages
   cancel-in-progress: true
 
 jobs:
-  build:
-    permissions:
-      contents: read
-      pages: read
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -27,8 +29,6 @@ jobs:
           cache-dependency-path: miniapp/package-lock.json
       - name: Build Mini Apps
         working-directory: miniapp
-        env:
-          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
         run: |
           npm ci
           npm run build
@@ -40,18 +40,6 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: miniapp/dist
-
-  deploy:
-    needs: build
-    permissions:
-      actions: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
-    steps:
       - name: Deploy static interfaces
         id: deployment
         uses: actions/deploy-pages@v4

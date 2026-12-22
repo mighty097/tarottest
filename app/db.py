@@ -16,7 +16,8 @@ class User(Base):
     telegram_id: Mapped[int] = mapped_column(Integer, unique=True, index=True)
     first_name: Mapped[str] = mapped_column(String(128), default="")
     username: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    personalization_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    personalization_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    personalization_reset_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     is_blocked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
 

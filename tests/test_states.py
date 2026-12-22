@@ -9,6 +9,10 @@ def test_valid_request_flow():
     status = transition(status, RequestStatus.CARDS_PENDING)
     status = transition(status, RequestStatus.INTERPRETING)
     status = transition(status, RequestStatus.DRAFT_READY)
+    status = transition(status, RequestStatus.SPREAD_READY)
+    status = transition(status, RequestStatus.CARDS_PENDING)
+    status = transition(status, RequestStatus.INTERPRETING)
+    status = transition(status, RequestStatus.DRAFT_READY)
     assert transition(status, RequestStatus.SENT) == RequestStatus.SENT
 
 

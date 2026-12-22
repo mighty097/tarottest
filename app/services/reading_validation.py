@@ -13,6 +13,11 @@ SYNTHESIS_CAUSAL_LINK_PATTERN = re.compile(
     r"(?:этого|[а-яё]+)|благодаря\s+[а-яё]+|потому\s+что|подталкива\w*\s+к|"
     r"поэтому|вследствие\s+этого|в\s+результате\s+этого|что\s+(?:привед[её]т|вызывает|порождает)|"
     r"это\s+(?:вызовет|порождает|обусловит)|следствием\s+станет|за\s+сч[её]т\s+этого|"
+    r"усилива\w*|ослабля\w*|меша\w*|блокиру\w*|препятству\w*|"
+    r"влияет\s+на|трансформиру\w*\s+в|может\s+прийти\s+через|"
+    r"служит\s+(?:основой|фундаментом|опорой)|"
+    r"созда[её]т\s+(?:барьер|почву|фундамент|основу|возможность)|"
+    r"закладыва\w*\s+(?:основу|фундамент)|перекрыва\w*\s+(?:возможность|путь)|"
     r"если[^.!?]{0,100}(?:сработает|путь\s+будет|результат\s+будет|исход\s+будет|"
     r"получится|привед[её]т|станет\s+возможным)|"
     r"это\s+вед[её]т\s+к|это\s+созда[её]т\s+(?:напряжение|риск)|"
@@ -56,6 +61,60 @@ def validate_synthesis_claims(text: str) -> list[str]:
             "тем или контрастов, если причинность прямо не задана значениями карт."
         ]
     return []
+
+
+POSITION_CAUSAL_CONNECTOR_PATTERN = re.compile(
+    r"из-за|потому\s+что|так\s+как|вследствие|привед[её]т\s+к|прив[её]л[аои]?\s+к|"
+    r"приводит\s+к|поэтому|(?:,\s*что\s+(?:привело|создало|вызвало))|"
+    r"в\s+результате|меша\w*|если\s+вы\s+(?:продолжите|будете)\s+",
+    re.IGNORECASE,
+)
+SOURCE_CAUSAL_MEANING_PATTERN = re.compile(
+    r"потому\s+что|поскольку|из-за|меша\w*|привод\w*\s+к|"
+    r"становится\s+причиной|вследствие|не\s+замеча\w*",
+    re.IGNORECASE,
+)
+
+
+def validate_position_causal_claims(positions: list[dict], facts: dict) -> list[dict]:
+    """Reject causal links that the selected card meaning does not itself establish."""
+    fact_by_id = {item["position_id"]: item for item in facts["positions"]}
+    issues: list[dict] = []
+    for answer in positions:
+        fact = fact_by_id[answer["position_id"]]
+        prose = answer.get("interpretation", "")
+        meaning = fact.get("meaning", "")
+        match = POSITION_CAUSAL_CONNECTOR_PATTERN.search(prose)
+        if not match:
+            continue
+        # A causal relation is allowed only when the card's verified meaning
+        # explicitly expresses one and the text uses a matching source concept.
+        supported = False
+        if SOURCE_CAUSAL_MEANING_PATTERN.search(meaning):
+            context = prose[max(0, match.start() - 70) : min(len(prose), match.end() + 90)]
+            meaning_terms = {
+                item[:6] for item in re.findall(r"[а-яё]{6,}", meaning.casefold())
+            }
+            context_terms = {
+                item[:6] for item in re.findall(r"[а-яё]{6,}", context.casefold())
+            }
+            supported = len(meaning_terms & context_terms) >= 1
+        if supported:
+            continue
+        issues.append(
+            {
+                "position_id": answer["position_id"],
+                "position_title": fact["position_title"],
+                "excerpt": prose[max(0, match.start() - 55) : min(len(prose), match.end() + 70)],
+                "meaning": meaning,
+                "reason": (
+                    f"Позиция «{fact['position_title']}»: трактовка строит причинную или "
+                    "временную связь, которой нет в проверенном значении карты. Сохраните "
+                    "перечисленные признаки как параллельные темы."
+                ),
+            }
+        )
+    return issues
 
 
 SAME_NUMBER_PATTERN = re.compile(
@@ -282,8 +341,16 @@ COURT_COUNT_PATTERN = re.compile(
 MAJOR_PREVALENCE_PATTERN = re.compile(
     r"(?:преоблада\w*|доминиру\w*|много)\s+старш\w*\s+аркан\w*", re.I
 )
+MAJOR_PREVALENCE_REVERSE_PATTERN = re.compile(
+    r"старш\w*\s+аркан\w*[^.!?]{0,45}(?:преоблада\w*|доминиру\w*|составля\w*\s+большинств\w*)",
+    re.I,
+)
 COURT_PREVALENCE_PATTERN = re.compile(
     r"(?:преоблада\w*|доминиру\w*|много)\s+придворн\w*\s+карт\w*", re.I
+)
+COURT_PREVALENCE_REVERSE_PATTERN = re.compile(
+    r"придворн\w*\s+карт\w*[^.!?]{0,45}(?:преоблада\w*|доминиру\w*|составля\w*\s+большинств\w*)",
+    re.I,
 )
 SUIT_COUNT_PATTERN = re.compile(
     r"(?P<count>одиннадцать|двенадцать|тринадцать|четырнадцать|один|одна|одно|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|\d+)"
@@ -293,6 +360,11 @@ SUIT_COUNT_PATTERN = re.compile(
 SUIT_PREVALENCE_PATTERN = re.compile(
     r"(?:преоблада\w*|доминиру\w*|большинств\w*|акцент\s+на)"
     r"[^.!?]{0,45}(?P<suit>подсвечник\w*|чайных\s+чаш\w*|чаш\w*|пер\w*|монет\w*)",
+    re.IGNORECASE,
+)
+SUIT_PREVALENCE_REVERSE_PATTERN = re.compile(
+    r"(?P<suit>подсвечник\w*|чайных\s+чаш\w*|чаш\w*|пер\w*|монет\w*)"
+    r"[^.!?]{0,45}(?:преоблада\w*|доминиру\w*|составля\w*\s+большинств\w*)",
     re.IGNORECASE,
 )
 SUIT_ALIASES = {
@@ -317,6 +389,15 @@ def _resolve_suit(suit_text: str) -> str | None:
             if any(normalized.startswith(alias) for alias in aliases)
         ),
         None,
+    )
+
+
+def _is_positive_prevalence(match: re.Match[str] | None) -> bool:
+    return bool(
+        match
+        and not re.search(
+            r"\bне\s+(?:преоблада|доминиру)", match.group(0), re.IGNORECASE
+        )
     )
 
 
@@ -347,16 +428,27 @@ def validate_distribution_claims(text: str, selected_cards: list[dict]) -> list[
                     f"Неверное распределение: заявлено {claimed} {label.lower()}, "
                     f"фактически {actual} из {total}."
                 )
-    if MAJOR_PREVALENCE_PATTERN.search(text) and majors < 3:
+    major_prevalence = MAJOR_PREVALENCE_PATTERN.search(text) or (
+        MAJOR_PREVALENCE_REVERSE_PATTERN.search(text)
+    )
+    if _is_positive_prevalence(major_prevalence) and majors < 3:
         flags.append(
             f"Нельзя говорить о преобладании Старших арканов: выпало {majors} из {total}; "
             "правило требует не менее трёх и доли от 40%."
         )
-    if MAJOR_PREVALENCE_PATTERN.search(text) and total and majors / total < 0.4 and majors >= 3:
+    if (
+        _is_positive_prevalence(major_prevalence)
+        and total
+        and majors / total < 0.4
+        and majors >= 3
+    ):
         flags.append(
             f"Нельзя говорить о преобладании Старших арканов: их доля {majors}/{total} ниже 40%."
         )
-    if COURT_PREVALENCE_PATTERN.search(text) and courts < 3:
+    court_prevalence = COURT_PREVALENCE_PATTERN.search(text) or (
+        COURT_PREVALENCE_REVERSE_PATTERN.search(text)
+    )
+    if _is_positive_prevalence(court_prevalence) and courts < 3:
         flags.append(
             f"Нельзя говорить о преобладании придворных карт: выпало {courts}; "
             "правило требует не менее трёх."
@@ -369,7 +461,13 @@ def validate_distribution_claims(text: str, selected_cards: list[dict]) -> list[
                 f"Неверное распределение масти: заявлено {claimed} карт масти {suit}, "
                 f"фактически {suit_counts.get(suit, 0)}."
             )
-    for match in SUIT_PREVALENCE_PATTERN.finditer(text):
+    suit_prevalence_matches = [
+        *SUIT_PREVALENCE_PATTERN.finditer(text),
+        *SUIT_PREVALENCE_REVERSE_PATTERN.finditer(text),
+    ]
+    for match in suit_prevalence_matches:
+        if not _is_positive_prevalence(match):
+            continue
         suit = _resolve_suit(match.group("suit"))
         actual = suit_counts.get(suit, 0) if suit else 0
         minor_count = sum(card.get("arcana") == "minor" for card in selected_cards)
@@ -510,7 +608,10 @@ def validate_position_alignment(positions: list[dict], facts: dict) -> list[str]
             r"непризнан|халат|нечест|вражд|искаж|самодовольств|жадност|устал|истощ"
         )
         supportive_terms = (
-            r"помога|поддерж|ресурс|опор|возможност|содейств|сильн\w* сторон|способност"
+            r"помога|поддерж|ресурс|опор|возможност|содейств|сильн\w* сторон|способност|"
+            r"нейтрализ|замечать\s+чужое\s+влияние|не\s+подавлять\s+чувств|"
+            r"самостоятельно\s+принимать\s+решени|не\s+поддава\w*|"
+            r"сохранить\s+свою\s+позици|сохранять\s+самостоятельност"
         )
         positive_outcome_position = bool(
             position_id == "what_pleases"
@@ -640,7 +741,8 @@ def validate_position_alignment(positions: list[dict], facts: dict) -> list[str]
         )
         for role_pattern, evidence_pattern in contextual_roles:
             if re.search(role_pattern, focus) and re.search(evidence_pattern, prose):
-                role_evidence_found = True
+                # This is only a lexical hint for ordinary alignment, not
+                # sufficient evidence to dismiss an explicit model warning.
                 break
 
         # A month is a time slot, not a semantic role requiring a separate
@@ -648,6 +750,9 @@ def validate_position_alignment(positions: list[dict], facts: dict) -> list[str]
         if re.search(r"\bмесяц\s+\d+\b", title.casefold()):
             role_evidence_found = True
 
+        # A generic lexical overlap with a contextual role is not enough to
+        # overrule the model's explicit semantic warning. Role-specific checks
+        # above (obstacle/help/advice/month etc.) may still resolve it.
         if fit in {"tension", "unclear"} and not role_evidence_found and not role_issue_added:
             label = "смысловое напряжение" if fit == "tension" else "неопределённость"
             flags.append(f"Позиция «{title}»: модель отметила {label}; требуется ручная проверка.")

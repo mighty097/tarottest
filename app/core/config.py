@@ -35,12 +35,11 @@ class Settings(BaseSettings):
     ollama_num_ctx: int = 8192
     default_deck: str = "jane_austen"
     max_spread_positions: int = 14
-    max_interpretation_chars: int = 2500
+    max_interpretation_chars: int = 4500
     enable_reversals: bool = False
     auto_send: bool = False
     lab_local_test_mode: bool = False
     lab_run_log_path: str = "data/lab_runs.jsonl"
-    daily_request_limit: int = 5
     invite_only: bool = False
     invite_code: str = ""
     whitelist_ids: str = ""

@@ -119,6 +119,7 @@ export default function ClientApp() {
         </>}
 
         {notice && <div className="client-notice" role="status">{notice}</div>}
+        <div className="client-memory"><span><b>Персональная память включена по умолчанию</b><small>В будущих трактовках учитываются до пяти последних раскладов и ваши оценки. Вопросы и тексты трактовок не передаются в контекст модели. Отключить память можно командой /memory_off, посмотреть сохранённое — /memory.</small></span></div>
         <button className="client-submit" onClick={submit}>Отправить заявку <span>→</span></button>
         <p className="client-privacy">Заявка поступит ведущему в закрытый рабочий чат. Расклад — повод для размышления, а не гарантированный прогноз.</p>
       </section>

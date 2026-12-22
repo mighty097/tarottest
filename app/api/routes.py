@@ -80,13 +80,16 @@ def _is_local_lab_request(request: Request) -> bool:
 
 
 def _has_active_interpretation_job(db: Session, request_id: int) -> bool:
-    return db.scalar(
-        select(Job.id).where(
-            Job.type == "interpret",
-            Job.status.in_(["queued", "running"]),
-            Job.payload["request_id"].as_integer() == request_id,
+    return (
+        db.scalar(
+            select(Job.id).where(
+                Job.type == "interpret",
+                Job.status.in_(["queued", "running"]),
+                Job.payload["request_id"].as_integer() == request_id,
+            )
         )
-    ) is not None
+        is not None
+    )
 
 
 def lab_user(
@@ -248,8 +251,11 @@ class SpreadEdit(BaseModel):
     mode: str | None = None
     name_ru: str | None = None
     name: str | None = None
+    when: str | None = Field(default=None, max_length=500)
+    layout: str | None = Field(default=None, max_length=500)
     positions: list[SpreadPosition] = Field(min_length=1, max_length=14)
     clarifier: bool = False
+    force_reset: bool = False
 
     @model_validator(mode="after")
     def positions_are_sequential(self):
@@ -260,12 +266,44 @@ class SpreadEdit(BaseModel):
         return self
 
 
+class RegeneratePositionMeaningInput(BaseModel):
+    position_n: int = Field(ge=1, le=14)
+    title: str = Field(min_length=2, max_length=100)
+    spread_name: str | None = Field(default=None, max_length=120)
+
+
+class RegenerateSpreadPositionsInput(BaseModel):
+    name_ru: str = Field(min_length=1, max_length=120)
+    positions: list[SpreadPosition] = Field(min_length=1, max_length=14)
+
+    @model_validator(mode="after")
+    def positions_are_sequential(self):
+        if [item.n for item in self.positions] != list(range(1, len(self.positions) + 1)):
+            raise ValueError("Номера позиций должны идти подряд с единицы")
+        return self
+
+
+class RegenerateSpreadDescriptionInput(BaseModel):
+    name_ru: str = Field(min_length=1, max_length=120)
+    positions: list[SpreadPosition] = Field(min_length=1, max_length=14)
+
+
+class RegenerateFullSpreadInput(BaseModel):
+    name_ru: str = Field(min_length=1, max_length=120)
+    description: str = Field(min_length=5, max_length=500)
+    positions: list[SpreadPosition] = Field(default_factory=list, max_length=14)
+
+
 class DraftUpdate(BaseModel):
     text: str = Field(min_length=1, max_length=10000)
 
 
 class RegenerateInput(BaseModel):
     hint: str = Field(default="", max_length=1000)
+
+
+class MemoryPreference(BaseModel):
+    enabled: bool
 
 
 class RuntimeSettings(BaseModel):
@@ -317,7 +355,6 @@ def get_catalog(deck: Literal["jane_austen"] = "jane_austen", user: dict = Depen
 async def create_request(
     body: NewRequest, user: dict = Depends(current_user), db: Session = Depends(get_db)
 ):
-    settings = get_settings()
     tg = user["user"]
     deck_id = "jane_austen"
     if not body.question.strip() and not body.spread_id:
@@ -336,7 +373,6 @@ async def create_request(
         raise HTTPException(422, "Для этого расклада обязательно укажите срок")
     if selected_spread and timeframe:
         selected_spread = {**selected_spread, "timeframe": timeframe}
-    since = datetime.now(UTC) - timedelta(days=1)
     existing = db.scalar(select(User).where(User.telegram_id == tg["id"]))
     if not existing:
         existing = User(
@@ -346,16 +382,6 @@ async def create_request(
         db.flush()
     if existing.is_blocked:
         raise HTTPException(403, "Доступ к сервису ограничен администратором")
-    count = (
-        db.scalar(
-            select(func.count(TarotRequest.id)).where(
-                TarotRequest.user_id == existing.id, TarotRequest.created_at >= since
-            )
-        )
-        or 0
-    )
-    if count >= settings.daily_request_limit:
-        raise HTTPException(429, "Достигнут дневной лимит заявок")
     duplicate_query = select(TarotRequest).where(
         TarotRequest.user_id == existing.id,
         TarotRequest.question == body.question.strip(),
@@ -370,7 +396,13 @@ async def create_request(
         )
     duplicate = db.scalar(duplicate_query.order_by(TarotRequest.id.desc()))
     if duplicate:
-        return {"id": duplicate.id, "status": duplicate.status, "duplicate": True}
+        db.commit()
+        return {
+            "id": duplicate.id,
+            "status": duplicate.status,
+            "duplicate": True,
+            "personalization_enabled": existing.personalization_enabled,
+        }
     crisis = is_crisis(body.question)
     sensitive = is_sensitive(body.question)
     request = TarotRequest(
@@ -437,7 +469,12 @@ async def create_request(
             )
         except Exception:
             log.exception("Could not send request confirmation for %s", request_id)
-    return {"id": request_id, "status": status, "requires_attention": sensitive}
+    return {
+        "id": request_id,
+        "status": status,
+        "requires_attention": sensitive,
+        "personalization_enabled": existing.personalization_enabled,
+    }
 
 
 @router.get("/requests")
@@ -461,6 +498,101 @@ def my_requests(user: dict = Depends(current_user), db: Session = Depends(get_db
         }
         for r in rows
     ]
+
+
+def _personalization_history(
+    db: Session,
+    owner: User,
+    exclude_request_id: int | None = None,
+    *,
+    include_disabled: bool = False,
+):
+    """Return a small, consent-bounded memory; never include questions or interpretation text."""
+    if not owner.personalization_enabled and not include_disabled:
+        return []
+    query = select(TarotRequest).where(
+        TarotRequest.user_id == owner.id,
+        TarotRequest.status == RequestStatus.SENT.value,
+    )
+    if exclude_request_id is not None:
+        query = query.where(TarotRequest.id != exclude_request_id)
+    if owner.personalization_reset_at is not None:
+        query = query.where(TarotRequest.created_at > owner.personalization_reset_at)
+    rows = db.scalars(query.order_by(TarotRequest.created_at.desc()).limit(5)).all()
+    result = []
+    for previous in rows:
+        previous_draws = db.scalars(
+            select(Draw).where(Draw.request_id == previous.id).order_by(Draw.position_n)
+        ).all()
+        previous_feedback = db.scalar(select(Feedback).where(Feedback.request_id == previous.id))
+        cards, _, _ = catalog(previous.deck or "jane_austen")
+        card_names = {card["id"]: card["name_ru"] for card in cards}
+        result.append(
+            {
+                "date": previous.created_at.date().isoformat(),
+                "spread": (previous.spread_json or {}).get("name_ru")
+                or (previous.spread_json or {}).get("name", "Свободный расклад"),
+                "topic": previous.topic or "не указана",
+                "cards": [
+                    {
+                        "card_id": draw.card_id,
+                        "card_name": card_names.get(draw.card_id, draw.card_id),
+                        "orientation": "reversed" if draw.reversed else "upright",
+                    }
+                    for draw in previous_draws
+                ],
+                "feedback": previous_feedback.rating if previous_feedback else "not_provided",
+            }
+        )
+    return result
+
+
+@router.get("/me/memory")
+def get_my_memory(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    owner = db.scalar(select(User).where(User.telegram_id == user["user"]["id"]))
+    if not owner:
+        return {"enabled": True, "items": []}
+    return {
+        "enabled": owner.personalization_enabled,
+        "items": _personalization_history(db, owner, include_disabled=True),
+    }
+
+
+@router.put("/me/memory")
+def update_my_memory(
+    body: MemoryPreference,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    telegram_user = user["user"]
+    owner = db.scalar(select(User).where(User.telegram_id == telegram_user["id"]))
+    if not owner:
+        owner = User(
+            telegram_id=telegram_user["id"],
+            first_name=telegram_user.get("first_name", ""),
+            username=telegram_user.get("username"),
+        )
+        db.add(owner)
+        db.flush()
+    if body.enabled and not owner.personalization_enabled:
+        # Consent applies prospectively: earlier readings are not silently imported.
+        owner.personalization_reset_at = datetime.now(UTC).replace(tzinfo=None)
+    owner.personalization_enabled = body.enabled
+    db.commit()
+    return {
+        "enabled": owner.personalization_enabled,
+        "items": _personalization_history(db, owner, include_disabled=True),
+    }
+
+
+@router.delete("/me/memory")
+def clear_my_memory(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    owner = db.scalar(select(User).where(User.telegram_id == user["user"]["id"]))
+    if not owner:
+        return {"cleared": True, "enabled": False, "items": []}
+    owner.personalization_reset_at = datetime.now(UTC).replace(tzinfo=None)
+    db.commit()
+    return {"cleared": True, "enabled": owner.personalization_enabled, "items": []}
 
 
 def forget_user_data(telegram_id: int, db: Session) -> None:
@@ -508,6 +640,9 @@ def admin_requests(user: dict = Depends(current_user), db: Session = Depends(get
     result = []
     for request in rows:
         owner = db.get(User, request.user_id)
+        saved_draws = db.scalars(
+            select(Draw).where(Draw.request_id == request.id).order_by(Draw.position_n)
+        ).all()
         result.append(
             {
                 "id": request.id,
@@ -518,6 +653,14 @@ def admin_requests(user: dict = Depends(current_user), db: Session = Depends(get
                 "client_telegram_id": owner.telegram_id if owner else None,
                 "client_blocked": owner.is_blocked if owner else False,
                 "spread": request.spread_json,
+                "draws": [
+                    {
+                        "position_n": item.position_n,
+                        "card_id": item.card_id,
+                        "reversed": item.reversed,
+                    }
+                    for item in saved_draws
+                ],
                 "failure_reason": request.failure_reason,
                 "sensitive_flag": request.sensitive_flag,
                 "sensitive_reviewed": request.sensitive_reviewed,
@@ -571,21 +714,191 @@ def approve_spread(
     request = db.get(TarotRequest, request_id)
     if not request:
         raise HTTPException(404, "Заявка не найдена")
+    if request.status == RequestStatus.INTERPRETING.value and _has_active_interpretation_job(
+        db, request_id
+    ):
+        raise HTTPException(409, "Дождитесь завершения текущей генерации трактовки")
+    previous_spread = request.spread_json or {}
+    updated_spread = {
+        **previous_spread,
+        **spread.model_dump(exclude_none=True, exclude={"force_reset"}),
+        "positions": [item.model_dump() for item in spread.positions],
+    }
+    schema_fields = ("name_ru", "name", "when", "layout", "positions", "clarifier")
+    schema_changed = spread.force_reset or any(
+        previous_spread.get(field) != updated_spread.get(field) for field in schema_fields
+    )
+    old_expected = len((request.spread_json or {}).get("positions", [])) + int(
+        bool((request.spread_json or {}).get("clarifier"))
+    )
+    new_expected = len(spread.positions) + int(bool(spread.clarifier))
     if request.status in {
         RequestStatus.SPREAD_PENDING.value,
         RequestStatus.SENSITIVE_REVIEW.value,
     }:
         request.status = transition(request.status, RequestStatus.SPREAD_READY).value
+    elif request.status == RequestStatus.CARDS_PENDING.value:
+        request.status = RequestStatus.SPREAD_READY.value
+    elif request.status == RequestStatus.DRAFT_READY.value:
+        if schema_changed:
+            request.status = transition(request.status, RequestStatus.SPREAD_READY).value
     elif request.status != RequestStatus.SPREAD_READY.value:
         raise HTTPException(409, "Схему нельзя утвердить в текущем статусе")
-    request.spread_json = {
-        **(request.spread_json or {}),
-        **spread.model_dump(exclude_none=True),
-        "positions": [item.model_dump() for item in spread.positions],
-    }
+    if schema_changed or old_expected != new_expected:
+        db.query(Draw).filter(Draw.request_id == request_id).delete()
+    if schema_changed:
+        db.query(Interpretation).filter(
+            Interpretation.request_id == request_id,
+            Interpretation.status == "draft",
+        ).update({"status": "superseded"}, synchronize_session=False)
+    request.spread_json = updated_spread
     audit(db, "spread_approved", request.id, user["user"]["id"])
     db.commit()
-    return {"id": request.id, "status": request.status}
+    return {
+        "id": request.id,
+        "status": request.status,
+        "schema_changed": schema_changed,
+        "draws_reset": schema_changed or old_expected != new_expected,
+    }
+
+
+def _spread_generation_runtime(db: Session) -> dict:
+    settings = get_settings()
+    stored = db.get(Setting, "runtime")
+    configured = stored.value if stored else {}
+    return {
+        "ollama_chat_model": configured.get("ollama_chat_model", settings.ollama_chat_model),
+        "temperature": configured.get("temperature", settings.temperature),
+        "max_interpretation_tokens": min(
+            int(configured.get("max_interpretation_tokens", settings.max_interpretation_tokens)),
+            1200,
+        ),
+    }
+
+
+@router.post("/admin/requests/{request_id}/spread/position-meaning")
+def regenerate_position_meaning(
+    request_id: int,
+    body: RegeneratePositionMeaningInput,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request or not request.spread_json:
+        raise HTTPException(404, "Схема расклада не найдена")
+    try:
+        from app.services.ollama import generate_spread_position_meaning
+
+        meaning = generate_spread_position_meaning(
+            name_ru=body.spread_name
+            or (request.spread_json or {}).get("name_ru")
+            or (request.spread_json or {}).get("name")
+            or "Пользовательская схема",
+            position_title=body.title,
+            question=request.question,
+            runtime=_spread_generation_runtime(db),
+        )
+    except Exception as exc:
+        log.exception("Could not generate spread position description for request %s", request_id)
+        raise HTTPException(
+            502, f"Не удалось сгенерировать описание позиции: {str(exc)[:180]}"
+        ) from exc
+    audit(
+        db,
+        f"spread_position_meaning_generated:{body.position_n}",
+        request.id,
+        user["user"]["id"],
+    )
+    db.commit()
+    return {"position_n": body.position_n, "title": body.title, "meaning": meaning}
+
+
+@router.post("/admin/requests/{request_id}/spread/regenerate-positions")
+def regenerate_all_spread_positions(
+    request_id: int,
+    body: RegenerateSpreadPositionsInput,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request or not request.spread_json:
+        raise HTTPException(404, "Схема расклада не найдена")
+    try:
+        from app.services.ollama import regenerate_spread_positions
+
+        positions = regenerate_spread_positions(
+            name_ru=body.name_ru,
+            question=request.question,
+            positions=[item.model_dump() for item in body.positions],
+            runtime=_spread_generation_runtime(db),
+        )
+    except Exception as exc:
+        log.exception("Could not regenerate spread positions for request %s", request_id)
+        raise HTTPException(502, f"Не удалось перегенерировать схему: {str(exc)[:180]}") from exc
+    audit(db, "spread_positions_regenerated", request.id, user["user"]["id"])
+    db.commit()
+    return {"positions": positions}
+
+
+@router.post("/admin/requests/{request_id}/spread/description")
+def regenerate_spread_description(
+    request_id: int,
+    body: RegenerateSpreadDescriptionInput,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request or not request.spread_json:
+        raise HTTPException(404, "Схема расклада не найдена")
+    try:
+        from app.services.ollama import generate_spread_description as generate_description
+
+        when = generate_description(
+            name_ru=body.name_ru,
+            question=request.question,
+            positions=[item.model_dump() for item in body.positions],
+            runtime=_spread_generation_runtime(db),
+        )
+    except Exception as exc:
+        log.exception("Could not generate spread description for request %s", request_id)
+        raise HTTPException(
+            502, f"Не удалось сгенерировать описание схемы: {str(exc)[:180]}"
+        ) from exc
+    audit(db, "spread_description_generated", request.id, user["user"]["id"])
+    db.commit()
+    return {"when": when}
+
+
+@router.post("/admin/requests/{request_id}/spread/regenerate-full")
+def regenerate_full_spread_route(
+    request_id: int,
+    body: RegenerateFullSpreadInput,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request or not request.spread_json:
+        raise HTTPException(404, "Схема расклада не найдена")
+    try:
+        from app.services.ollama import regenerate_full_spread
+
+        positions = regenerate_full_spread(
+            name_ru=body.name_ru,
+            description=body.description,
+            question=request.question,
+            current_positions=[item.model_dump() for item in body.positions],
+            runtime=_spread_generation_runtime(db),
+        )
+    except Exception as exc:
+        log.exception("Could not regenerate full spread for request %s", request_id)
+        raise HTTPException(502, f"Не удалось спроектировать схему: {str(exc)[:180]}") from exc
+    audit(db, "spread_fully_regenerated", request.id, user["user"]["id"])
+    db.commit()
+    return {"positions": positions, "count": len(positions)}
 
 
 @router.post("/admin/requests/{request_id}/sensitive-review")
@@ -761,7 +1074,10 @@ def get_interpretation(
     require_admin(user)
     item = db.scalar(
         select(Interpretation)
-        .where(Interpretation.request_id == request_id)
+        .where(
+            Interpretation.request_id == request_id,
+            Interpretation.status != "superseded",
+        )
         .order_by(Interpretation.version.desc())
     )
     if not item:
@@ -821,9 +1137,7 @@ def update_draft(
     )
 
     request = db.get(TarotRequest, request_id)
-    drawn_card_ids = db.scalars(
-        select(Draw.card_id).where(Draw.request_id == request_id)
-    ).all()
+    drawn_card_ids = db.scalars(select(Draw.card_id).where(Draw.request_id == request_id)).all()
     allowed_names = supported_names_for_cards(drawn_card_ids, request.deck) if request else set()
 
     item.flag_details = validate_manual_text(
@@ -840,9 +1154,7 @@ def update_draft(
             item.structured.get("positions", []), item.facts
         )
         item.flag_details = [
-            flag
-            for flag in item.flag_details
-            if flag.get("code") != "position_alignment"
+            flag for flag in item.flag_details if flag.get("code") != "position_alignment"
         ]
         item.flag_details.extend(
             {
@@ -1055,9 +1367,7 @@ async def next_job(db: Session = Depends(get_db)):
     settings = get_settings()
     expired_jobs = fail_expired_jobs(db, settings.worker_lease_seconds)
     failed_requests: list[TarotRequest] = []
-    active_jobs = db.scalars(
-        select(Job).where(Job.status.in_(["queued", "running"]))
-    ).all()
+    active_jobs = db.scalars(select(Job).where(Job.status.in_(["queued", "running"]))).all()
     active_request_ids = {
         active.payload.get("request_id")
         for active in active_jobs
@@ -1065,10 +1375,15 @@ async def next_job(db: Session = Depends(get_db)):
     }
     for expired_job in expired_jobs:
         request = db.get(TarotRequest, expired_job.payload.get("request_id"))
-        if request and request.id not in active_request_ids and request.status in {
-            RequestStatus.SPREAD_PENDING.value,
-            RequestStatus.INTERPRETING.value,
-        }:
+        if (
+            request
+            and request.id not in active_request_ids
+            and request.status
+            in {
+                RequestStatus.SPREAD_PENDING.value,
+                RequestStatus.INTERPRETING.value,
+            }
+        ):
             request.status = transition(request.status, RequestStatus.FAILED).value
             request.failure_reason = expired_job.last_error
             audit(db, "job_failed", request.id)
@@ -1127,22 +1442,22 @@ async def next_job(db: Session = Depends(get_db)):
             }
         )
         if owner and request is not None and owner.personalization_enabled:
-            history_rows = db.scalars(
-                select(TarotRequest)
-                .where(
-                    TarotRequest.user_id == owner.id,
-                    TarotRequest.id != request.id,
-                    TarotRequest.status == RequestStatus.SENT.value,
+            history_query = select(TarotRequest).where(
+                TarotRequest.user_id == owner.id,
+                TarotRequest.id != request.id,
+                TarotRequest.status == RequestStatus.SENT.value,
+            )
+            if owner.personalization_reset_at is not None:
+                history_query = history_query.where(
+                    TarotRequest.created_at > owner.personalization_reset_at
                 )
-                .order_by(TarotRequest.created_at.desc())
-                .limit(5)
+            history_rows = db.scalars(
+                history_query.order_by(TarotRequest.created_at.desc()).limit(5)
             ).all()
             history = []
             for previous in history_rows:
                 previous_draws = db.scalars(
-                    select(Draw)
-                    .where(Draw.request_id == previous.id)
-                    .order_by(Draw.position_n)
+                    select(Draw).where(Draw.request_id == previous.id).order_by(Draw.position_n)
                 ).all()
                 previous_feedback = db.scalar(
                     select(Feedback).where(Feedback.request_id == previous.id)
@@ -1152,6 +1467,7 @@ async def next_job(db: Session = Depends(get_db)):
                         "date": previous.created_at.date().isoformat(),
                         "spread": (previous.spread_json or {}).get("name_ru")
                         or (previous.spread_json or {}).get("name", "Свободный расклад"),
+                        "topic": previous.topic or "не указана",
                         "cards": [
                             {
                                 "card_id": draw.card_id,

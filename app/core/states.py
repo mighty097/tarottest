@@ -44,6 +44,7 @@ TRANSITIONS: dict[RequestStatus, set[RequestStatus]] = {
     },
     RequestStatus.INTERPRETING: {RequestStatus.DRAFT_READY, RequestStatus.FAILED},
     RequestStatus.DRAFT_READY: {
+        RequestStatus.SPREAD_READY,
         RequestStatus.INTERPRETING,
         RequestStatus.SENT,
         RequestStatus.REJECTED,

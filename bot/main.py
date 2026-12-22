@@ -83,7 +83,8 @@ async def help_command(message: Message) -> None:
     await message.answer(
         "/start — открыть приложение\n/status — мои заявки\n"
         "/memory — настройки персонализации\n/memory_on — разрешить персонализацию\n"
-        "/memory_off — отключить персонализацию\n/forget — удалить мои данные"
+        "/memory_off — отключить персонализацию\n/memory_clear — очистить память\n"
+        "/forget — удалить мои данные"
     )
 
 
@@ -94,14 +95,30 @@ async def memory_status(message: Message) -> None:
         return
     with SessionLocal() as db:
         owner = db.scalar(select(User).where(User.telegram_id == sender.id))
-        enabled = bool(owner and owner.personalization_enabled)
+        enabled = owner is None or owner.personalization_enabled
+        from app.api.routes import _personalization_history
+
+        items = _personalization_history(db, owner, include_disabled=True) if owner else []
     state = "включена" if enabled else "выключена"
+    remembered = "\n".join(
+        f"• {item['date']} · {item['spread']} · тема: {item['topic']} · "
+        f"{len(item['cards'])} карт · оценка: {item['feedback']}"
+        for item in items
+    )
     await message.answer(
         f"Персонализация сейчас {state}.\n"
-        "При включении модель сможет учитывать до пяти последних раскладов: тип, карты, "
-        "ориентации и вашу оценку. Текущий вопрос и свободные комментарии в память модели "
-        "не передаются.\n\n"
-        "Включить: /memory_on\nОтключить: /memory_off\nУдалить все данные: /forget"
+        "При включении в будущих трактовках модель сможет учитывать до пяти завершённых "
+        "раскладов: широкую тему, схему, карты, ориентации и вашу оценку. Вопросы, тексты "
+        "трактовок и свободные комментарии в память модели не передаются.\n\n"
+        + (
+            "Сейчас сохранено (не передаётся модели, пока память выключена):\n" + remembered
+            if remembered and not enabled
+            else "Сейчас в памяти:\n" + remembered
+            if remembered
+            else "Сохранённых записей пока нет.\n"
+        )
+        + "\nВключить: /memory_on\nОтключить: /memory_off\n"
+        "Очистить память: /memory_clear\nУдалить все данные: /forget"
     )
 
 
@@ -119,11 +136,14 @@ async def memory_enable(message: Message) -> None:
                 username=sender.username,
             )
             db.add(owner)
+        if not owner.personalization_enabled:
+            owner.personalization_reset_at = datetime.now(UTC).replace(tzinfo=None)
         owner.personalization_enabled = True
         db.commit()
     await message.answer(
-        "Персонализация включена. В будущих трактовках можно будет учитывать до пяти "
-        "последних раскладов и ваших оценок. Изменить выбор можно командой /memory_off."
+        "Персонализация включена. В будущих трактовках будут автоматически учитываться до "
+        "пяти завершённых раскладов после момента включения и ваши оценки. Изменить выбор "
+        "можно командой /memory_off. Посмотреть сохранённое: /memory."
     )
 
 
@@ -134,12 +154,35 @@ async def memory_disable(message: Message) -> None:
         return
     with SessionLocal() as db:
         owner = db.scalar(select(User).where(User.telegram_id == sender.id))
-        if owner:
-            owner.personalization_enabled = False
-            db.commit()
+        if not owner:
+            owner = User(
+                telegram_id=sender.id,
+                first_name=sender.first_name or "",
+                username=sender.username,
+            )
+            db.add(owner)
+        owner.personalization_enabled = False
+        db.commit()
     await message.answer(
         "Персонализация отключена. Прошлые данные не будут передаваться модели в новых "
-        "трактовках. Удалить все заявки, оценки и данные можно командой /forget."
+        "трактовках. Очистить историю памяти можно командой /memory_clear, а все заявки, "
+        "оценки и данные — командой /forget."
+    )
+
+
+@router.message(Command("memory_clear"))
+async def memory_clear(message: Message) -> None:
+    sender = message.from_user
+    if not sender:
+        return
+    with SessionLocal() as db:
+        owner = db.scalar(select(User).where(User.telegram_id == sender.id))
+        if owner:
+            owner.personalization_reset_at = datetime.now(UTC).replace(tzinfo=None)
+            db.commit()
+    await message.answer(
+        "История персонализации очищена. Сами заявки и трактовки остались в истории. "
+        "Если память включена, новые записи начнут собираться с этого момента."
     )
 
 

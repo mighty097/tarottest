@@ -420,3 +420,4 @@ MLX-LM на M1 Pro; llama.cpp Metal; Ollama остаётся baseline.
 Сначала deterministic facts builder + structured response + Python renderer + targeted repair. Затем локальный A/B на уже установленных Qwen3.5:4b, Magnitude Qwen3.5 4B и Gemma4:e4b. Если локального качества недостаточно — cloud aliases на синтетических данных и только после согласования.
 
 **Модель должна интерпретировать; приложение должно гарантировать факты, структуру, арифметику, источники, длину и безопасность.**
+

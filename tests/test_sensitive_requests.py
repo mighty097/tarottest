@@ -36,7 +36,6 @@ def test_sensitive_question_is_held_for_personal_review_without_queuing_reading(
             invite_only=False,
             whitelist=set(),
             admins=set(),
-            daily_request_limit=5,
             default_deck="jane_austen",
         ),
     )
@@ -101,7 +100,6 @@ def test_invite_only_is_disabled_for_public_request_intake(database, monkeypatch
             invite_only=False,
             whitelist=set(),
             admins={42},
-            daily_request_limit=5,
             default_deck="jane_austen",
         ),
     )
@@ -129,6 +127,34 @@ def test_invite_only_is_disabled_for_public_request_intake(database, monkeypatch
         assert sent
 
 
+def test_user_can_submit_more_than_five_requests_in_a_day(database, monkeypatch):
+    sent = []
+
+    async def notify_admin(*args, **kwargs):
+        sent.append(args)
+
+    async def send_client(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(routes, "notify_new_request", notify_admin)
+    monkeypatch.setattr(routes, "send_client_message", send_client)
+    user = {"user": {"id": 654321, "first_name": "Тест", "username": None}}
+
+    with database() as db:
+        results = [
+            asyncio.run(
+                routes.create_request(
+                    routes.NewRequest(question=f"Отдельный вопрос номер {index}"), user, db
+                )
+            )
+            for index in range(1, 8)
+        ]
+
+        assert len({item["id"] for item in results}) == 7
+        assert db.query(TarotRequest).count() == 7
+        assert len(sent) == 7
+
+
 def test_blocked_client_cannot_submit_new_request(database, monkeypatch):
     monkeypatch.setattr(
         routes,
@@ -138,7 +164,6 @@ def test_blocked_client_cannot_submit_new_request(database, monkeypatch):
             invite_only=False,
             whitelist=set(),
             admins={42},
-            daily_request_limit=5,
             default_deck="jane_austen",
         ),
     )
@@ -205,7 +230,6 @@ def test_period_spread_requires_and_persists_timeframe(database, monkeypatch):
             invite_only=False,
             whitelist=set(),
             admins=set(),
-            daily_request_limit=5,
             default_deck="jane_austen",
         ),
     )
@@ -240,3 +264,44 @@ def test_period_spread_requires_and_persists_timeframe(database, monkeypatch):
         assert request.spread_json["timeframe"] == "ближайшая неделя"
         assert len(request.spread_json["positions"]) == 6
         assert "ближайшая неделя" in sent_to_admin[-1][0][3]
+
+
+def test_request_intake_has_no_daily_cap(database, monkeypatch):
+    sent = []
+
+    async def notify_admin(*args, **kwargs):
+        sent.append(args)
+
+    async def send_client(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(
+        routes,
+        "get_settings",
+        lambda: SimpleNamespace(
+            invite_code="",
+            invite_only=False,
+            whitelist=set(),
+            admins=set(),
+            default_deck="jane_austen",
+        ),
+    )
+    monkeypatch.setattr(routes, "notify_new_request", notify_admin)
+    monkeypatch.setattr(routes, "send_client_message", send_client)
+
+    with database() as db:
+        results = [
+            asyncio.run(
+                routes.create_request(
+                    routes.NewRequest(question=f"Отдельный тестовый вопрос №{index}"),
+                    {"user": {"id": 345678, "first_name": "Тест", "username": None}},
+                    db,
+                )
+            )
+            for index in range(1, 9)
+        ]
+        assert len({item["id"] for item in results}) == 8
+        assert db.query(TarotRequest).count() == 8
+        assert len(sent) == 8
+
+

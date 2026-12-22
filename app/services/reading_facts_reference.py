@@ -392,6 +392,15 @@ def split_message(text, limit=4000):
 def render_reading(facts, resp, *, user_name=None, signature="", limit=4000):
     """Код добавляет заголовки, карты, ориентацию, art line, фон и подпись."""
     e = html.escape
+
+    def prose(value):
+        """Escape model prose while allowing only the agreed **bold** emphasis."""
+        parts = re.split(r"\*\*(.+?)\*\*", value.strip())
+        return "".join(
+            f"<b>{e(part)}</b>" if index % 2 else e(part)
+            for index, part in enumerate(parts)
+        )
+
     blocks = [
         f"<b>{e(facts['spread']['name_ru'])}</b>\n"
         + (f"{e(user_name)}, вот ваш расклад." if user_name else "Ваш расклад.")
@@ -401,7 +410,7 @@ def render_reading(facts, resp, *, user_name=None, signature="", limit=4000):
             " (перевёрнутая)" if p["reversed"] else ""
         )
         art = f"\n<i>{e(p['art_line'])}</i>" if p["art_line"] else ""
-        blocks.append(f"{head}\n{e(resp['positions'][p['key']].strip())}{art}")
+        blocks.append(f"{head}\n{prose(resp['positions'][p['key']])}{art}")
     if facts["background"]:
         blocks.append("<b>Общая картина</b>\n" + "\n".join(e(x) for x in facts["background"]))
     blocks.append("<b>Вывод</b>\n" + e(resp["synthesis"].strip()))

@@ -463,13 +463,16 @@ def interpret_with_ollama(payload: dict) -> tuple[str, str, list[str]]:
                 "not_provided": "оценки нет",
             }.get(entry.get("feedback", "not_provided"), "оценки нет")
             personalization_lines.append(
-                f"{entry.get('date', '')}: {entry.get('spread', 'расклад')}; "
+                f"{entry.get('date', '')}: тема {entry.get('topic', 'не указана')}; "
+                f"{entry.get('spread', 'расклад')}; "
                 f"карты: {', '.join(card_labels)}; обратная связь: {rating}."
             )
         user_prompt += (
             "\n\nДобровольно включённая краткая история пользователя. Это не доказательство "
-            "и не основание менять значения карт; используй только для настройки тона и "
-            "практической конкретики:\n" + "\n".join(personalization_lines)
+            "и не основание менять значения карт или переносить прошлые выводы. Повторяющаяся "
+            "тема может помочь сохранить контекст, а оценка — скорректировать тон и практическую "
+            "подачу; не делай выводов о фактах жизни пользователя:\n"
+            + "\n".join(personalization_lines)
         )
 
     def validate_draft(text: str) -> list[str]:
@@ -718,3 +721,220 @@ def _audit_story_claims(
         return flags
     except Exception as exc:
         return [f"Сюжетный аудит не выполнен: {str(exc)[:200]}"]
+
+
+def generate_spread_position_meaning(
+    *, name_ru: str, position_title: str, question: str = "", runtime: dict | None = None
+) -> str:
+    """Generate one position description from its title without changing that title."""
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {"meaning": {"type": "string", "minLength": 20, "maxLength": 500}},
+        "required": ["meaning"],
+    }
+    client = OllamaClient(runtime)
+    raw = client.chat(
+        [
+            {
+                "role": "system",
+                "content": (
+                    "Ты методист, который формулирует ясные описания позиций раскладов Таро. "
+                    "Опиши, какой аспект вопроса рассматривает позиция и на что направить "
+                    "внимание. 1–2 предложения, без предсказаний, гарантий и мистификации. "
+                    "Не меняй название позиции. Верни только JSON."
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "spread_name": name_ru,
+                        "position_title": position_title,
+                        "question_context": question[:500],
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        schema=schema,
+    )
+    meaning = json.loads(raw)["meaning"].strip()
+    if len(meaning) < 20:
+        raise ValueError("Модель вернула слишком короткое описание позиции")
+    return meaning
+
+
+def regenerate_spread_positions(
+    *, name_ru: str, question: str, positions: list[dict], runtime: dict | None = None
+) -> list[dict]:
+    """Rewrite all position titles and descriptions while preserving numbering."""
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "positions": {
+                "type": "array",
+                "minItems": len(positions),
+                "maxItems": len(positions),
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "n": {"type": "integer", "minimum": 1},
+                        "title": {"type": "string", "minLength": 2, "maxLength": 100},
+                        "meaning": {"type": "string", "minLength": 20, "maxLength": 500},
+                    },
+                    "required": ["n", "title", "meaning"],
+                },
+            }
+        },
+        "required": ["positions"],
+    }
+    client = OllamaClient(runtime)
+    raw = client.chat(
+        [
+            {
+                "role": "system",
+                "content": (
+                    "Ты проектируешь логичные и непересекающиеся позиции расклада Таро. "
+                    "Сохрани исходное количество и порядок позиций. Каждая позиция должна "
+                    "рассматривать отдельный аспект, не дублировать соседние. Заголовок — "
+                    "короткий вопрос или тема, описание — 1–2 ясных предложения. Не обещай "
+                    "предсказаний и не добавляй мистических гарантий. Верни только JSON."
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "spread_name": name_ru,
+                        "question_context": question[:500],
+                        "current_positions": positions,
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        schema=schema,
+    )
+    generated = json.loads(raw)["positions"]
+    if [item["n"] for item in generated] != [item["n"] for item in positions]:
+        raise ValueError("Модель изменила нумерацию позиций")
+    return generated
+
+
+def regenerate_full_spread(
+    *,
+    name_ru: str,
+    description: str,
+    question: str = "",
+    current_positions: list[dict] | None = None,
+    runtime: dict | None = None,
+) -> list[dict]:
+    """Design a complete spread from its brief, not by paraphrasing existing positions."""
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "positions": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 14,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "n": {"type": "integer", "minimum": 1, "maximum": 14},
+                        "title": {"type": "string", "minLength": 2, "maxLength": 100},
+                        "meaning": {"type": "string", "minLength": 20, "maxLength": 500},
+                    },
+                    "required": ["n", "title", "meaning"],
+                },
+            }
+        },
+        "required": ["positions"],
+    }
+    client = OllamaClient(runtime)
+    raw = client.chat(
+        [
+            {
+                "role": "system",
+                "content": (
+                    "Ты проектируешь расклады Таро с нуля по авторскому брифу. "
+                    "Бриф — главный источник требований: он задаёт замысел расклада. "
+                    "Создай новую альтернативную схему, а не повтор предыдущей версии: "
+                    "не используй прежние заголовки, не повторяй прежний порядок и не дублируй "
+                    "те же смысловые роли под другими словами. Старые позиции ниже — только "
+                    "список того, чего следует избегать, а не образец для копирования. "
+                    "Если авторский бриф не изменился, всё равно предложи другой разумный "
+                    "способ раскрыть его тему. "
+                    "Не переписывай старые позиции и не сохраняй их структуру автоматически. "
+                    "Сам выбери обоснованное число "
+                    "позиций от 1 до 14; выстрой последовательную логику от контекста к ключевым "
+                    "аспектам и итогу, без дублирования и искусственных позиций. Заголовок каждой "
+                    "позиции — конкретный вопрос или аспект, описание — 1–2 предложения о том, что "
+                    "именно она помогает рассмотреть. Не предсказывай гарантированные события. "
+                    "Нумеруй подряд с единицы. Верни только JSON."
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "spread_name": name_ru,
+                        "author_brief": description,
+                        "question_context": question[:500],
+                        "old_positions_for_reference_only": current_positions or [],
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        schema=schema,
+    )
+    generated = json.loads(raw)["positions"]
+    if not 1 <= len(generated) <= 14 or [item["n"] for item in generated] != list(
+        range(1, len(generated) + 1)
+    ):
+        raise ValueError("Модель вернула некорректную структуру позиций")
+    return generated
+
+
+def generate_spread_description(
+    *, name_ru: str, question: str = "", positions: list[dict], runtime: dict | None = None
+) -> str:
+    """Generate the catalogue-style 'when' description from a user-authored spread name."""
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {"when": {"type": "string", "minLength": 30, "maxLength": 500}},
+        "required": ["when"],
+    }
+    client = OllamaClient(runtime)
+    raw = client.chat(
+        [
+            {
+                "role": "system",
+                "content": (
+                    "Ты редактор каталога раскладов. По заданному названию и позициям напиши "
+                    "краткое описание: для каких запросов и ситуаций подходит схема, что она "
+                    "помогает рассмотреть. Не переименовывай схему, не добавляй новые позиции "
+                    "и не обещай точных предсказаний. 1–3 предложения. Верни только JSON."
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "spread_name": name_ru,
+                        "question_context": question[:500],
+                        "positions": positions,
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        schema=schema,
+    )
+    return json.loads(raw)["when"].strip()

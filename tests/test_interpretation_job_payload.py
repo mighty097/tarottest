@@ -190,6 +190,120 @@ def test_worker_includes_only_opted_in_users_compact_history(database, monkeypat
         assert "Чужой" not in str(history)
 
 
+def test_memory_is_enabled_by_default_and_can_be_cleared_without_deleting_readings(database):
+    from datetime import UTC, datetime, timedelta
+
+    with database() as db:
+        owner = User(telegram_id=543231, first_name="Клиент")
+        db.add(owner)
+        db.flush()
+        old = TarotRequest(
+            user_id=owner.id,
+            status=RequestStatus.SENT.value,
+            question="Старый вопрос не попадёт в память модели",
+            spread_json={"name_ru": "Старый расклад"},
+            created_at=datetime.now(UTC) - timedelta(days=2),
+        )
+        db.add(old)
+        db.flush()
+        db.add(Draw(request_id=old.id, position_n=1, card_id="candles_01", reversed=False))
+        db.commit()
+        telegram_user = {"user": {"id": owner.telegram_id, "first_name": "Клиент"}}
+
+        assert owner.personalization_enabled is True
+        initial_memory = routes.get_my_memory(telegram_user, db)
+        assert initial_memory["enabled"] is True
+        assert len(initial_memory["items"]) == 1
+        assert initial_memory["items"][0]["spread"] == "Старый расклад"
+
+        recent = TarotRequest(
+            user_id=owner.id,
+            status=RequestStatus.SENT.value,
+            question="Не включать текст вопроса",
+            spread_json={"name_ru": "Новый расклад"},
+        )
+        db.add(recent)
+        db.flush()
+        db.add(Draw(request_id=recent.id, position_n=1, card_id="coins_02", reversed=True))
+        db.commit()
+
+        memory = routes.get_my_memory(telegram_user, db)
+        assert memory["enabled"] is True
+        assert len(memory["items"]) == 2
+        assert memory["items"][0]["spread"] == "Новый расклад"
+        assert memory["items"][0]["cards"][0]["card_name"]
+        assert "question" not in str(memory)
+
+        disabled = routes.update_my_memory(
+            routes.MemoryPreference(enabled=False), telegram_user, db
+        )
+        assert disabled["enabled"] is False
+        assert len(disabled["items"]) == 2
+        assert routes._personalization_history(db, owner) == []
+
+        reenabled = routes.update_my_memory(
+            routes.MemoryPreference(enabled=True), telegram_user, db
+        )
+        assert reenabled["enabled"] is True
+        assert reenabled["items"] == []
+
+        cleared = routes.clear_my_memory(telegram_user, db)
+        assert cleared == {"cleared": True, "enabled": True, "items": []}
+        assert db.get(TarotRequest, recent.id) is not None
+
+
+def test_worker_does_not_send_readings_from_before_memory_consent(database, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    monkeypatch.setattr(
+        routes,
+        "get_settings",
+        lambda: SimpleNamespace(worker_lease_seconds=60, ollama_chat_model="qwen3.5:9b"),
+    )
+    with database() as db:
+        owner = User(
+            telegram_id=543232,
+            first_name="Клиент",
+            personalization_enabled=True,
+            personalization_reset_at=datetime.now(UTC).replace(tzinfo=None),
+        )
+        db.add(owner)
+        db.flush()
+        previous = TarotRequest(
+            user_id=owner.id,
+            status=RequestStatus.SENT.value,
+            question="Не должно попасть в контекст",
+            spread_json={"name_ru": "До согласия"},
+            created_at=datetime.now(UTC) - timedelta(days=1),
+        )
+        current = TarotRequest(
+            user_id=owner.id,
+            status=RequestStatus.INTERPRETING.value,
+            question="Новый вопрос",
+            spread_json={"name_ru": "Текущий расклад", "positions": [{"n": 1, "title": "Суть"}]},
+        )
+        db.add_all([previous, current])
+        db.flush()
+        db.add_all(
+            [
+                Draw(request_id=previous.id, position_n=1, card_id="candles_01", reversed=False),
+                Draw(request_id=current.id, position_n=1, card_id="coins_02", reversed=False),
+                Job(
+                    type="interpret",
+                    payload={"request_id": current.id},
+                    status="queued",
+                    attempts=0,
+                ),
+            ]
+        )
+        db.flush()
+
+        result = asyncio.run(routes.next_job(db))
+
+        assert result["payload"]["personalization_enabled"] is True
+        assert result["payload"]["personalization_history"] == []
+
+
 def test_regeneration_reuses_saved_spread_cards_and_includes_admin_hint(database, monkeypatch):
     monkeypatch.setattr(routes, "require_admin", lambda _user: None)
     with database() as db:
