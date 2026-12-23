@@ -217,6 +217,82 @@ def test_approving_changed_spread_clears_incompatible_saved_draws(database, monk
         assert db.query(Draw).filter(Draw.request_id == request.id).count() == 0
 
 
+def test_approving_regenerated_spread_preserves_selected_cards_by_position(database, monkeypatch):
+    monkeypatch.setattr(routes, "require_admin", lambda _user: None)
+    with database() as db:
+        owner = User(telegram_id=543293, first_name="Клиент")
+        db.add(owner)
+        db.flush()
+        request = TarotRequest(
+            user_id=owner.id,
+            question="Тестовый вопрос",
+            status="cards_pending",
+            spread_json={
+                "name_ru": "Старая схема",
+                "positions": [
+                    {"n": 1, "title": "Суть", "meaning": "Старое описание первой позиции."},
+                    {"n": 2, "title": "Развитие", "meaning": "Старое описание второй позиции."},
+                ],
+            },
+        )
+        db.add(request)
+        db.flush()
+        from app.db import Draw
+
+        db.add_all(
+            [
+                Draw(request_id=request.id, position_n=1, card_id="quills_01", reversed=False),
+                Draw(request_id=request.id, position_n=2, card_id="coins_01", reversed=True),
+            ]
+        )
+        db.commit()
+
+        result = routes.approve_spread(
+            request.id,
+            routes.SpreadEdit(
+                name_ru="Обновлённая схема",
+                when="Новая структура для более подробного рассмотрения вопроса.",
+                positions=[
+                    {
+                        "n": 1,
+                        "title": "Новая первая позиция",
+                        "meaning": "Новое описание первой позиции достаточно подробное.",
+                    },
+                    {
+                        "n": 2,
+                        "title": "Новая вторая позиция",
+                        "meaning": "Новое описание второй позиции достаточно подробное.",
+                    },
+                    {
+                        "n": 3,
+                        "title": "Новая третья позиция",
+                        "meaning": "Новое описание третьей позиции достаточно подробное.",
+                    },
+                ],
+                force_reset=True,
+                preserve_draws=True,
+                preserved_draws=[
+                    routes.DrawInput(position_n=1, card_id="quills_01"),
+                    routes.DrawInput(position_n=2, card_id="coins_01", reversed=True),
+                ],
+            ),
+            {"user": {"id": 123}},
+            db,
+        )
+
+        saved = db.query(Draw).filter(Draw.request_id == request.id).order_by(Draw.position_n).all()
+        assert result["schema_changed"] is True
+        assert result["draws_reset"] is False
+        assert result["draws_preserved"] == 2
+        db.refresh(request)
+        assert "preserve_draws" not in request.spread_json
+        assert "preserved_draws" not in request.spread_json
+        assert [(item.position_n, item.card_id, item.reversed) for item in saved] == [
+            (1, "quills_01", False),
+            (2, "coins_01", True),
+        ]
+
+
 def test_draft_ready_request_can_switch_spread_and_invalidates_old_cards_and_draft(
     database, monkeypatch
 ):

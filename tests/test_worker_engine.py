@@ -35,6 +35,13 @@ def test_real_worker_defaults_to_structured_pipeline(monkeypatch) -> None:
             "facts": {"positions": []},
             "calls": 1,
             "elapsed_ms": 1234,
+            "metrics": {
+                "diagnostic_trace": {
+                    "position_causality": [{"position_id": "p1", "excerpt": "Причинная связь"}],
+                    "synthesis_causality": [],
+                    "repair_no_change": [],
+                }
+            },
         },
     )
 
@@ -49,7 +56,15 @@ def test_real_worker_defaults_to_structured_pipeline(monkeypatch) -> None:
         "structured": {"positions": []},
         "facts": {"positions": []},
         "telegram_html": None,
-        "metrics": {"calls": 1, "elapsed_ms": 1234},
+        "metrics": {
+            "calls": 1,
+            "elapsed_ms": 1234,
+            "diagnostic_trace": {
+                "position_causality": [{"position_id": "p1", "excerpt": "Причинная связь"}],
+                "synthesis_causality": [],
+                "repair_no_change": [],
+            },
+        },
     }
 
 

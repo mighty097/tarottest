@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     temperature: float = 0.7
     structured_reading_temperature: float = 0.35
     max_interpretation_tokens: int = 3072
-    ollama_num_ctx: int = 8192
+    ollama_num_ctx: int = 16384
     default_deck: str = "jane_austen"
     max_spread_positions: int = 14
     max_interpretation_chars: int = 4500
