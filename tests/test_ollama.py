@@ -39,7 +39,7 @@ def test_ollama_json_chat_disables_thinking_and_records_runtime_metrics(monkeypa
     assert result == '{"ok":true}'
     assert captured["body"]["think"] is False
     assert captured["body"]["format"]["type"] == "object"
-    assert captured["body"]["options"]["num_ctx"] == 8192
+    assert captured["body"]["options"]["num_ctx"] == 16384
     assert client.call_metrics[0]["thinking_chars"] == 0
     assert client.call_metrics[0]["prompt_eval_count"] == 20
     assert client.call_metrics[0]["eval_count"] == 8

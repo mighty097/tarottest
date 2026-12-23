@@ -1,6 +1,7 @@
 import ipaddress
 import logging
 from collections.abc import Sequence
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from urllib.parse import urlsplit
@@ -114,6 +115,143 @@ def lab_user(
     raise HTTPException(401, "Telegram authorization required")
 
 
+def _visible_interpretation_flags(flags: list[dict] | None) -> list[dict]:
+    hidden = {"position_causality", "synthesis_causality", "repair_no_change"}
+    return [flag for flag in (flags or []) if flag.get("code") not in hidden]
+
+
+def _structured_prose_snapshot(value: dict | None) -> tuple[dict[str, str], str, str]:
+    value = value if isinstance(value, dict) else {}
+    positions = value.get("positions", [])
+    if not isinstance(positions, list):
+        positions = []
+    by_id = {
+        str(entry.get("position_id")): str(entry.get("interpretation", "")).strip()
+        for entry in positions
+        if isinstance(entry, dict) and entry.get("position_id")
+    }
+    return (
+        by_id,
+        str(value.get("synthesis", "")).strip(),
+        str(value.get("advice", "")).strip(),
+    )
+
+
+def _structured_prose_from_rendered_text(
+    text: str, facts: dict, current_structured: dict
+) -> dict | None:
+    """Extract the exact editable prose fields from the canonical admin text view.
+
+    Older stored readings may not contain the rendering metadata needed for a safe
+    round-trip. Those records retain their legacy behavior; current structured
+    readings must parse completely or the edit is rejected rather than validated
+    against stale fields.
+    """
+    facts_positions = facts.get("positions") if isinstance(facts, dict) else None
+    current_positions = (
+        current_structured.get("positions")
+        if isinstance(current_structured, dict)
+        else None
+    )
+    required_fact_keys = ("position_n", "position_title", "card_name", "orientation")
+    if not (
+        isinstance(facts_positions, list)
+        and facts_positions
+        and isinstance(current_positions, list)
+        and len(current_positions) == len(facts_positions)
+        and all(
+            isinstance(fact, dict)
+            and fact.get("position_id")
+            and all(key in fact for key in required_fact_keys)
+            for fact in facts_positions
+        )
+    ):
+        return None
+
+    current_by_id = {
+        str(entry.get("position_id")): entry
+        for entry in current_positions
+        if isinstance(entry, dict) and entry.get("position_id")
+    }
+    if len(current_by_id) != len(facts_positions) or any(
+        str(fact["position_id"]) not in current_by_id for fact in facts_positions
+    ):
+        raise ValueError("Структура черновика не совпадает с проверенными позициями")
+
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    headers = [f"{fact['position_n']}. {fact['position_title']}" for fact in facts_positions]
+    positions: list[tuple[dict, int, int]] = []
+    cursor = 0
+    for fact, header in zip(facts_positions, headers, strict=True):
+        try:
+            header_index = lines.index(header, cursor)
+        except ValueError as exc:
+            raise ValueError(
+                f"Не найдена строка позиции «{fact['position_title']}» в тексте черновика"
+            ) from exc
+        orientation = "перевёрнутая" if fact["orientation"] == "reversed" else "прямая"
+        expected_card_line = f"{fact['card_name']} ({orientation})"
+        if header_index + 2 >= len(lines) or lines[header_index + 1] != expected_card_line:
+            raise ValueError(
+                f"Не удалось однозначно определить границы позиции «{fact['position_title']}»"
+            )
+        positions.append((fact, header_index, header_index + 2))
+        cursor = header_index + 1
+
+    try:
+        synthesis_index = lines.index("Общая картина", positions[-1][1] + 1)
+        advice_index = lines.index("Практический ориентир", synthesis_index + 1)
+    except ValueError as exc:
+        raise ValueError(
+            "В тексте не найдены разделы общего вывода и практического ориентира"
+        ) from exc
+
+    updated = deepcopy(current_structured)
+    updated_by_id = {
+        str(entry["position_id"]): entry for entry in updated["positions"]
+    }
+    for index, (fact, _header_index, prose_start) in enumerate(positions):
+        prose_end = positions[index + 1][1] if index + 1 < len(positions) else synthesis_index
+        body_lines = lines[prose_start:prose_end]
+        while body_lines and not body_lines[-1].strip():
+            body_lines.pop()
+        art_line = str(fact.get("art_line") or "").strip()
+        if art_line and body_lines and body_lines[-1].strip() == art_line:
+            body_lines.pop()
+        prose = "\n".join(body_lines).strip()
+        if not prose:
+            raise ValueError(f"Текст позиции «{fact['position_title']}» не может быть пустым")
+        if len(prose) > 700:
+            raise ValueError(f"Текст позиции «{fact['position_title']}» превышает 700 символов")
+        entry = updated_by_id[str(fact["position_id"])]
+        previous_visible_prose = str(entry.get("interpretation", "")).replace("**", "").strip()
+        if prose != previous_visible_prose:
+            # The model's original fit label no longer describes the edited wording.
+            # Mark it unresolved so role-alignment checks do not trust stale metadata.
+            entry["position_fit"] = "unclear"
+        entry["interpretation"] = prose
+        if "position_answer" in entry:
+            entry["position_answer"] = prose
+
+    synthesis = "\n".join(lines[synthesis_index + 1 : advice_index]).strip()
+    if not synthesis or len(synthesis) > 900:
+        raise ValueError("Общий вывод должен содержать от 1 до 900 символов")
+    updated["synthesis"] = synthesis
+
+    advice_end = len(lines)
+    for marker in ("Фон расклада", "Расклад — повод для размышления, а не прогноз."):
+        try:
+            marker_index = lines.index(marker, advice_index + 1)
+        except ValueError:
+            continue
+        advice_end = min(advice_end, marker_index)
+    advice = "\n".join(lines[advice_index + 1 : advice_end]).strip()
+    if not advice or len(advice) > 400:
+        raise ValueError("Практический ориентир должен содержать от 1 до 400 символов")
+    updated["advice"] = advice
+    return updated
+
+
 def audit(
     db: Session, action: str, request_id: int | None = None, actor_id: int | None = None
 ) -> None:
@@ -144,7 +282,7 @@ def _interpretation_job_payload(
 
     runtime_settings = {
         "ollama_chat_model": configured.get("ollama_chat_model", settings.ollama_chat_model),
-        "ollama_audit_model": configured.get("ollama_audit_model", settings.ollama_audit_model),
+        "critic_enabled": False,
         "temperature": configured.get("temperature", settings.structured_reading_temperature),
         "max_interpretation_tokens": configured.get(
             "max_interpretation_tokens", settings.max_interpretation_tokens
@@ -158,6 +296,10 @@ def _interpretation_job_payload(
         "enable_reversals": configured.get("enable_reversals", settings.enable_reversals),
         "signature": configured.get("signature", ""),
     }
+    if runtime_settings["critic_enabled"]:
+        runtime_settings["ollama_audit_model"] = configured.get(
+            "ollama_audit_model", settings.ollama_audit_model
+        )
     owner = db.get(User, request.user_id)
     payload = {
         "request_id": request.id,
@@ -256,6 +398,8 @@ class SpreadEdit(BaseModel):
     positions: list[SpreadPosition] = Field(min_length=1, max_length=14)
     clarifier: bool = False
     force_reset: bool = False
+    preserve_draws: bool = False
+    preserved_draws: list[DrawInput] = Field(default_factory=list, max_length=14)
 
     @model_validator(mode="after")
     def positions_are_sequential(self):
@@ -263,6 +407,17 @@ class SpreadEdit(BaseModel):
             raise ValueError("Номера позиций должны идти подряд с единицы")
         if self.clarifier and len(self.positions) >= 14:
             raise ValueError("Уточняющая карта не помещается: максимум 14 карт всего")
+        if not self.preserve_draws and self.preserved_draws:
+            raise ValueError("Карты можно передавать только при включённом preserve_draws")
+        if self.preserve_draws:
+            if len({item.position_n for item in self.preserved_draws}) != len(
+                self.preserved_draws
+            ):
+                raise ValueError("Номера сохраняемых карт не должны повторяться")
+            if len({item.card_id for item in self.preserved_draws}) != len(
+                self.preserved_draws
+            ):
+                raise ValueError("Сохраняемые карты не должны повторяться")
         return self
 
 
@@ -296,10 +451,21 @@ class RegenerateFullSpreadInput(BaseModel):
 
 class DraftUpdate(BaseModel):
     text: str = Field(min_length=1, max_length=10000)
+    structured: dict | None = None
+    edit_tags: list[
+        Literal[
+            "meaning_error", "causal_overreach", "position_mismatch", "tone", "categorical_claim"
+        ]
+    ] = Field(default_factory=list, max_length=5)
 
 
 class RegenerateInput(BaseModel):
     hint: str = Field(default="", max_length=1000)
+
+
+class RewriteFieldInput(BaseModel):
+    field: str = Field(min_length=1, max_length=80)
+    tag: Literal["categorical_claim", "position_mismatch", "meaning_error", "causal_overreach"]
 
 
 class MemoryPreference(BaseModel):
@@ -308,6 +474,7 @@ class MemoryPreference(BaseModel):
 
 class RuntimeSettings(BaseModel):
     auto_send: bool = False
+    critic_enabled: bool = False
     ollama_chat_model: str = Field(default="qwen3.5:9b", min_length=1, max_length=100)
     temperature: float = Field(default=0.35, ge=0, le=2)
     max_interpretation_chars: int = Field(default=2500, ge=300, le=10000)
@@ -721,7 +888,9 @@ def approve_spread(
     previous_spread = request.spread_json or {}
     updated_spread = {
         **previous_spread,
-        **spread.model_dump(exclude_none=True, exclude={"force_reset"}),
+        **spread.model_dump(
+            exclude_none=True, exclude={"force_reset", "preserve_draws", "preserved_draws"}
+        ),
         "positions": [item.model_dump() for item in spread.positions],
     }
     schema_fields = ("name_ru", "name", "when", "layout", "positions", "clarifier")
@@ -744,8 +913,33 @@ def approve_spread(
             request.status = transition(request.status, RequestStatus.SPREAD_READY).value
     elif request.status != RequestStatus.SPREAD_READY.value:
         raise HTTPException(409, "Схему нельзя утвердить в текущем статусе")
+    draws_reset = False
+    preserved_draws_count = 0
     if schema_changed or old_expected != new_expected:
-        db.query(Draw).filter(Draw.request_id == request_id).delete()
+        if spread.preserve_draws:
+            preserved_draws = spread.preserved_draws
+            if any(item.position_n > new_expected for item in preserved_draws):
+                raise HTTPException(
+                    422, "Сохраняемая карта ссылается на позицию, которой нет в новой схеме"
+                )
+            valid_cards = {card["id"] for card in catalog(request.deck)[0]}
+            if any(item.card_id not in valid_cards for item in preserved_draws):
+                raise HTTPException(422, "Среди сохраняемых карт есть неизвестная карта")
+            db.query(Draw).filter(Draw.request_id == request_id).delete()
+            for item in preserved_draws:
+                db.add(
+                    Draw(
+                        request_id=request_id,
+                        position_n=item.position_n,
+                        card_id=item.card_id,
+                        reversed=item.reversed,
+                    )
+                )
+            preserved_draws_count = len(preserved_draws)
+            draws_reset = not preserved_draws
+        else:
+            db.query(Draw).filter(Draw.request_id == request_id).delete()
+            draws_reset = True
     if schema_changed:
         db.query(Interpretation).filter(
             Interpretation.request_id == request_id,
@@ -758,7 +952,8 @@ def approve_spread(
         "id": request.id,
         "status": request.status,
         "schema_changed": schema_changed,
-        "draws_reset": schema_changed or old_expected != new_expected,
+        "draws_reset": draws_reset,
+        "draws_preserved": preserved_draws_count,
     }
 
 
@@ -1085,10 +1280,100 @@ def get_interpretation(
     return {
         "id": item.id,
         "version": item.version,
+        "status": item.status,
         "text": item.text,
-        "flags": item.flags,
-        "flag_details": item.flag_details or [],
+        "flags": [flag["message"] for flag in _visible_interpretation_flags(item.flag_details)],
+        "flag_details": _visible_interpretation_flags(item.flag_details),
+        "edit_tags": (item.edit_stats or {}).get("edit_tags", []),
+        "structured": item.structured or {},
+        "facts": item.facts or {},
+        "diagnostic_trace": (item.metrics or {}).get("diagnostic_trace"),
     }
+
+
+@router.post("/admin/requests/{request_id}/rewrite-field")
+def rewrite_draft_field(
+    request_id: int,
+    body: RewriteFieldInput,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request or request.status != RequestStatus.DRAFT_READY.value:
+        raise HTTPException(409, "Переписывать можно только готовый черновик")
+    item = db.scalar(
+        select(Interpretation)
+        .where(Interpretation.request_id == request_id, Interpretation.status == "draft")
+        .order_by(Interpretation.version.desc())
+    )
+    if not item or not item.structured or not item.facts:
+        raise HTTPException(409, "Для этого черновика нет структурированных данных")
+    field_text = ""
+    field_context = {}
+    if body.field.startswith("position_"):
+        position_id = body.field.removeprefix("position_")
+        position = next(
+            (
+                entry
+                for entry in item.structured.get("positions", [])
+                if entry.get("position_id") == position_id
+            ),
+            None,
+        )
+        facts_position = next(
+            (
+                entry
+                for entry in item.facts.get("positions", [])
+                if entry.get("position_id") == position_id
+            ),
+            None,
+        )
+        if not position or not facts_position:
+            raise HTTPException(404, "Позиция не найдена")
+        field_text = str(position.get("interpretation", ""))
+        field_context = {
+            **facts_position,
+            "verified_meaning": facts_position.get("meaning", ""),
+            "verified_keywords": facts_position.get("keywords", []),
+        }
+    elif body.field in {"synthesis", "advice"}:
+        field_text = str(item.structured.get(body.field, ""))
+        field_context = {
+            "field": body.field,
+            "positions": [
+                {
+                    **entry,
+                    "verified_meaning": entry.get("meaning", ""),
+                    "verified_keywords": entry.get("keywords", []),
+                }
+                for entry in item.facts.get("positions", [])
+            ],
+            "question": "",
+        }
+    else:
+        raise HTTPException(422, "Недопустимое поле")
+    if not field_text.strip():
+        raise HTTPException(422, "Поле пустое")
+    field_context = {**field_context, "question": request.question}
+    stored = db.get(Setting, "runtime")
+    configured = stored.value if stored else {}
+    runtime = {
+        "ollama_chat_model": configured.get("ollama_chat_model", get_settings().ollama_chat_model),
+        "temperature": configured.get("temperature", get_settings().temperature),
+        "max_interpretation_tokens": min(1200, configured.get("max_interpretation_tokens", 1200)),
+        "ollama_num_ctx": 4096,
+    }
+    try:
+        from app.services.structured_reading import rewrite_reading_field_by_tag
+
+        proposal = rewrite_reading_field_by_tag(field_text, body.tag, field_context, runtime)
+    except Exception as exc:
+        log.exception("Manual field rewrite failed for request %s", request_id)
+        raise HTTPException(502, "Не удалось получить вариант переписывания") from exc
+    audit(db, "draft_field_rewrite_proposed", request_id, user["user"]["id"])
+    db.commit()
+    return {"field": body.field, "tag": body.tag, "before": field_text, "proposed": proposal}
 
 
 @router.get("/admin/stats/edits")
@@ -1114,13 +1399,18 @@ def update_draft(
     db: Session = Depends(get_db),
 ):
     require_admin(user)
+    request = db.get(TarotRequest, request_id)
+    if not request:
+        raise HTTPException(404, "Заявка не найдена")
+    if request.status != RequestStatus.DRAFT_READY.value:
+        raise HTTPException(409, "Изменять можно только готовый черновик")
     item = db.scalar(
         select(Interpretation)
-        .where(Interpretation.request_id == request_id)
+        .where(Interpretation.request_id == request_id, Interpretation.status == "draft")
         .order_by(Interpretation.version.desc())
     )
     if not item:
-        raise HTTPException(404, "Черновик не найден")
+        raise HTTPException(409, "Активный черновик не найден или уже отправлен")
     runtime = db.get(Setting, "runtime")
     max_chars = (
         runtime.value.get("max_interpretation_chars", get_settings().max_interpretation_chars)
@@ -1128,7 +1418,45 @@ def update_draft(
         else get_settings().max_interpretation_chars
     )
     previous_text = item.text
+    try:
+        synced_structured = _structured_prose_from_rendered_text(
+            body.text, item.facts or {}, item.structured or {}
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if synced_structured is not None:
+        if body.structured is not None:
+            incoming_snapshot = _structured_prose_snapshot(body.structured)
+            current_snapshot = _structured_prose_snapshot(item.structured)
+            synced_snapshot = _structured_prose_snapshot(synced_structured)
+            if incoming_snapshot != current_snapshot and incoming_snapshot != synced_snapshot:
+                raise HTTPException(
+                    422,
+                    "Структурированные поля не совпадают с видимым текстом. "
+                    "Обновите черновик и повторите сохранение.",
+                )
+        # The complete text shown to the administrator is the delivery source of
+        # truth. Keep the structured copy used by dynamic validators in sync with it.
+        item.structured = synced_structured
+    elif body.structured and item.structured:
+        # Compatibility path for legacy drafts that predate rendered position facts.
+        legacy_structured = deepcopy(item.structured)
+        incoming_positions = {
+            entry.get("position_id"): entry
+            for entry in body.structured.get("positions", [])
+            if isinstance(entry, dict)
+        }
+        for entry in legacy_structured.get("positions", []):
+            candidate = incoming_positions.get(entry.get("position_id"), {}).get("interpretation")
+            if isinstance(candidate, str) and candidate.strip() and len(candidate) <= 700:
+                entry["interpretation"] = candidate.strip()
+        for key, limit in (("synthesis", 900), ("advice", 400)):
+            candidate = body.structured.get(key)
+            if isinstance(candidate, str) and candidate.strip() and len(candidate) <= limit:
+                legacy_structured[key] = candidate.strip()
+        item.structured = legacy_structured
     item.text = body.text
+    item.edit_stats = {**(item.edit_stats or {}), "edit_tags": body.edit_tags}
     if body.text != previous_text:
         item.telegram_html = None
     from app.services.reading_facts_reference import (
@@ -1136,43 +1464,167 @@ def update_draft(
         validate_manual_text,
     )
 
-    request = db.get(TarotRequest, request_id)
     drawn_card_ids = db.scalars(select(Draw.card_id).where(Draw.request_id == request_id)).all()
     allowed_names = supported_names_for_cards(drawn_card_ids, request.deck) if request else set()
 
+    dynamic_review_codes = {
+        "position_alignment",
+        "person_state_qualification",
+        "forecast_certainty",
+        "position_contract_mismatch",
+        "synthesis_causal_overreach",
+        "foreign_script_contamination",
+        "russian_language_quality",
+    }
+    structured_positions = (
+        item.structured.get("positions") if isinstance(item.structured, dict) else None
+    )
+    facts_positions = item.facts.get("positions") if isinstance(item.facts, dict) else None
+    has_structured_validation_context = bool(
+        isinstance(structured_positions, list)
+        and structured_positions
+        and isinstance(facts_positions, list)
+        and facts_positions
+        and all(
+            isinstance(entry, dict) and entry.get("position_id") for entry in structured_positions
+        )
+        and all(
+            isinstance(entry, dict) and entry.get("position_id") for entry in facts_positions
+        )
+    )
+    preserved_flags = [
+        flag
+        for flag in (item.flag_details or [])
+        if not (has_structured_validation_context and flag.get("code") in dynamic_review_codes)
+    ]
     item.flag_details = validate_manual_text(
         body.text,
         max_chars,
-        item.flag_details or [],
+        preserved_flags,
         previous_text=previous_text,
         allowed_names=allowed_names,
     )
-    if body.text == previous_text and item.structured and item.facts:
-        from app.services.reading_validation import validate_position_alignment
-
-        current_alignment = validate_position_alignment(
-            item.structured.get("positions", []), item.facts
+    if has_structured_validation_context:
+        validation_structured = item.structured
+        assert isinstance(validation_structured, dict)
+        validation_facts = item.facts
+        assert isinstance(validation_facts, dict)
+        from app.services.reading_validation import (
+            validate_auxiliary_future_promises,
+            validate_forecast_certainty,
+            validate_person_state_qualification,
+            validate_position_alignment,
+            validate_position_contract_conflicts,
+            validate_prose_language_integrity,
+            validate_synthesis_causal_overreach,
         )
-        item.flag_details = [
-            flag for flag in item.flag_details if flag.get("code") != "position_alignment"
-        ]
-        item.flag_details.extend(
+
+        position_answers = validation_structured.get("positions", [])
+        current_flags: list[dict] = []
+        if position_answers and all(
+            entry.get("position_id") and "position_fit" in entry for entry in position_answers
+        ):
+            current_flags.extend(
+                {
+                    "severity": "review",
+                    "code": "position_alignment",
+                    "where": "positions",
+                    "detail": detail,
+                    "message": detail,
+                }
+                for detail in validate_position_alignment(position_answers, validation_facts)
+            )
+        current_flags.extend(
             {
                 "severity": "review",
-                "code": "position_alignment",
-                "where": "positions",
-                "detail": detail,
-                "message": detail,
+                "code": "person_state_qualification",
+                "where": f"position_{issue['position_id']}",
+                "detail": issue["reason"],
+                "message": issue["reason"],
             }
-            for detail in current_alignment
+            for issue in validate_person_state_qualification(position_answers, validation_facts)
         )
-    item.flags = [flag["message"] for flag in item.flag_details]
+        current_flags.extend(
+            {
+                "severity": "review",
+                "code": "forecast_certainty",
+                "where": f"position_{issue['position_id']}",
+                "detail": issue["reason"],
+                "message": issue["reason"],
+            }
+            for issue in validate_forecast_certainty(position_answers, validation_facts)
+        )
+        current_flags.extend(
+            {
+                "severity": "review",
+                "code": "forecast_certainty",
+                "where": issue["field"],
+                "detail": issue["reason"],
+                "message": issue["reason"],
+            }
+            for issue in validate_auxiliary_future_promises(
+                {
+                    "synthesis": validation_structured.get("synthesis", ""),
+                    "advice": validation_structured.get("advice", ""),
+                }
+            )
+        )
+        current_flags.extend(
+            {
+                "severity": "blocker",
+                "code": "position_contract_mismatch",
+                "where": f"position_{issue['position_id']}",
+                "detail": issue["reason"],
+                "message": issue["reason"],
+            }
+            for issue in validate_position_contract_conflicts(position_answers, validation_facts)
+        )
+        language_fields = {
+            **{
+                f"position_{entry['position_id']}": str(entry.get("interpretation", ""))
+                for entry in position_answers
+                if isinstance(entry, dict) and entry.get("position_id")
+            },
+            "synthesis": str(validation_structured.get("synthesis", "")),
+            "advice": str(validation_structured.get("advice", "")),
+        }
+        current_flags.extend(
+            {
+                "severity": issue["severity"],
+                "code": issue["code"],
+                "where": issue["field"],
+                "detail": issue["reason"],
+                "message": issue["reason"],
+            }
+            for issue in validate_prose_language_integrity(language_fields)
+        )
+        current_flags.extend(
+            {
+                "severity": "blocker",
+                "code": "synthesis_causal_overreach",
+                "where": "synthesis",
+                "detail": issue["reason"],
+                "message": issue["reason"],
+            }
+            for issue in validate_synthesis_causal_overreach(
+                str(validation_structured.get("synthesis", ""))
+            )
+        )
+        item.flag_details.extend(current_flags)
+    else:
+        item.flag_details.extend(
+            flag
+            for flag in preserved_flags
+            if flag.get("severity") == "blocker"
+            and flag.get("code") in dynamic_review_codes
+        )
+    item.flags = [flag["message"] for flag in _visible_interpretation_flags(item.flag_details)]
     audit(db, "draft_updated", request_id, user["user"]["id"])
     db.commit()
     return {
         "saved": True,
         "flags": item.flags,
-        "flag_details": item.flag_details or [],
+        "flag_details": _visible_interpretation_flags(item.flag_details),
     }
 
 
@@ -1213,7 +1665,15 @@ async def send_interpretation(
         db.commit()
         await notify_admin_failure(request_id, request.failure_reason)
         raise HTTPException(502, "Telegram не принял сообщение") from exc
-    item.edit_stats = build_edit_stats(item.generated_text or item.text, item.text)
+    item.edit_stats = {
+        **build_edit_stats(
+            item.generated_text or item.text,
+            item.text,
+            generated_positions=(item.metrics or {}).get("generated_position_texts"),
+            structured=item.structured,
+        ),
+        "edit_tags": (item.edit_stats or {}).get("edit_tags", []),
+    }
     item.status = "sent"
     request.status = transition(request.status, RequestStatus.SENT).value
     audit(db, "interpretation_sent", request_id, user["user"]["id"])
@@ -1263,6 +1723,7 @@ def get_admin_settings(user: dict = Depends(current_user), db: Session = Depends
     stored = db.get(Setting, "runtime")
     defaults = RuntimeSettings(
         auto_send=get_settings().auto_send,
+        critic_enabled=False,
         ollama_chat_model=get_settings().ollama_chat_model,
         temperature=get_settings().structured_reading_temperature,
         max_interpretation_chars=get_settings().max_interpretation_chars,
@@ -1274,6 +1735,7 @@ def get_admin_settings(user: dict = Depends(current_user), db: Session = Depends
     return {
         **(stored.value if stored else defaults.model_dump()),
         "default_deck": "jane_austen",
+        "critic_enabled": False,
         "auto_send": False,
     }
 
@@ -1286,6 +1748,7 @@ def update_admin_settings(
 ):
     require_admin(user)
     body.auto_send = False
+    body.critic_enabled = False
     stored = db.get(Setting, "runtime")
     body.default_deck = "jane_austen"
     if stored:
@@ -1320,7 +1783,7 @@ def run_reading_lab(
     runtime = stored.value if stored else {}
     runtime = {
         "ollama_chat_model": runtime.get("ollama_chat_model", get_settings().ollama_chat_model),
-        "ollama_audit_model": runtime.get("ollama_audit_model", get_settings().ollama_audit_model),
+        "critic_enabled": False,
         "temperature": get_settings().structured_reading_temperature,
         "max_interpretation_tokens": runtime.get(
             "max_interpretation_tokens", get_settings().max_interpretation_tokens
@@ -1329,6 +1792,10 @@ def run_reading_lab(
             "max_interpretation_chars", get_settings().max_interpretation_chars
         ),
     }
+    if runtime["critic_enabled"]:
+        runtime["ollama_audit_model"] = runtime.get(
+            "ollama_audit_model", get_settings().ollama_audit_model
+        )
     lab_request = {
         "question": body.question.strip(),
         "deck": body.deck,
@@ -1534,7 +2001,27 @@ async def complete_job(job_id: int, body: CompleteJob, db: Session = Depends(get
                     pipeline=body.result.get("pipeline", "legacy"),
                     structured=body.result.get("structured"),
                     facts=body.result.get("facts"),
-                    metrics=body.result.get("metrics"),
+                    metrics={
+                        **(body.result.get("metrics") or {}),
+                        **(
+                            {
+                                "generated_position_texts": {
+                                    entry.get("position_id"): entry.get("interpretation", "")
+                                    for entry in (body.result.get("structured") or {}).get(
+                                        "positions", []
+                                    )
+                                    if entry.get("position_id")
+                                }
+                            }
+                            if any(
+                                entry.get("position_id")
+                                for entry in (body.result.get("structured") or {}).get(
+                                    "positions", []
+                                )
+                            )
+                            else {}
+                        ),
+                    },
                     telegram_html=body.result.get("telegram_html"),
                     flag_details=body.result.get("flag_details", []),
                     flags=body.result.get("flags", []),
@@ -1565,7 +2052,12 @@ async def complete_job(job_id: int, body: CompleteJob, db: Session = Depends(get
                 await send_client_message(
                     owner.telegram_id, item.text, html_chunks=item.telegram_html
                 )
-                item.edit_stats = build_edit_stats(item.generated_text or item.text, item.text)
+                item.edit_stats = build_edit_stats(
+                    item.generated_text or item.text,
+                    item.text,
+                    generated_positions=(item.metrics or {}).get("generated_position_texts"),
+                    structured=item.structured,
+                )
                 item.status = "sent"
                 request.status = transition(request.status, RequestStatus.SENT).value
                 db.commit()

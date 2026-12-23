@@ -13,6 +13,16 @@ def test_no_tracked_files_are_ignored() -> None:
     if shutil.which("git") is None:
         pytest.skip("git is unavailable")
 
+    repository = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if repository.returncode != 0 or repository.stdout.strip() != "true":
+        pytest.skip("repository metadata is not included in this source-only audit package")
+
     result = subprocess.run(
         ["git", "ls-files", "-ci", "--exclude-standard"],
         cwd=ROOT,

@@ -1,20 +1,32 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from app.api.routes import LabReadingInput, lab_available, lab_user
+from app.api.routes import LabReadingInput, _visible_interpretation_flags, lab_available, lab_user
 from app.services.catalog import catalog
 from app.services.lab_run_log import append_lab_run
 from app.services.ollama import OllamaClient
 from app.services.reading_facts_reference import validate_manual_text
 from app.services.reading_validation import (
+    is_person_state_position,
+    position_causality_severity,
+    validate_auxiliary_future_promises,
+    validate_card_meaning_polarity,
     validate_distribution_claims,
+    validate_forecast_certainty,
+    validate_monthly_question_alignment,
+    validate_past_biographical_claims,
+    validate_person_state_qualification,
     validate_position_alignment,
     validate_position_causal_claims,
+    validate_position_contract_conflicts,
+    validate_prose_language_integrity,
     validate_reading_claims,
+    validate_synthesis_causal_overreach,
     validate_synthesis_claims,
 )
 from app.services.structured_reading import (
@@ -22,11 +34,15 @@ from app.services.structured_reading import (
     WHAT_WILL_HAPPEN_POSITIONS,
     StructuredPosition,
     StructuredReading,
+    _build_writer_system_prompt,
     _field_budgets,
     _is_supported_parallel_phrase,
+    _monthly_question_contract,
+    _position_heading,
     _position_reading_focus,
     _position_response_contract,
     _response_schema,
+    _strip_repeated_core_claim,
     build_reading_facts,
     interpret_structured_reading,
     reconcile_ending_targets,
@@ -183,6 +199,96 @@ def test_position_alignment_surfaces_positive_card_conflict_and_model_tension():
     answers[2]["position_fit"] = "tension"
     flags = validate_position_alignment(answers, facts)
     assert any("смысловое напряжение" in flag for flag in flags)
+
+
+def test_card_meaning_polarity_flags_positive_independence_claim_against_reversed_meaning():
+    facts = {
+        "positions": [
+            {
+                "position_id": "outcome",
+                "meaning": "Благополучие держится на чужих ресурсах; независимость под вопросом.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "outcome",
+            "interpretation": (
+                "Вероятный итог — обретение большей самостоятельности "
+                "и финансовой устойчивости."
+            ),
+        }
+    ]
+
+    issues = validate_card_meaning_polarity(answers, facts)
+
+    assert len(issues) == 1
+    assert issues[0]["position_id"] == "outcome"
+
+
+def test_card_meaning_polarity_allows_interpretation_that_keeps_the_qualified_risk():
+    facts = {
+        "positions": [
+            {
+                "position_id": "outcome",
+                "meaning": "Благополучие держится на чужих ресурсах; независимость под вопросом.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "outcome",
+            "interpretation": (
+                "Возможная тема результата — зависимость от внешних ресурсов "
+                "и необходимость проверить финансовую опору."
+            ),
+        }
+    ]
+
+    assert validate_card_meaning_polarity(answers, facts) == []
+
+
+def test_card_meaning_polarity_does_not_flag_positive_meaning_that_supports_independence():
+    facts = {
+        "positions": [
+            {
+                "position_id": "outcome",
+                "meaning": (
+                    "Заслуженный достаток и независимость; можно наслаждаться плодами труда."
+                ),
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "outcome",
+            "interpretation": "Сохранение независимости и самодостаточности остаётся важной темой.",
+        }
+    ]
+
+    assert validate_card_meaning_polarity(answers, facts) == []
+
+
+def test_card_meaning_polarity_does_not_flag_positive_term_qualified_as_a_risk():
+    facts = {
+        "positions": [
+            {
+                "position_id": "outcome",
+                "meaning": "Благополучие держится на чужих ресурсах; независимость под вопросом.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "outcome",
+            "interpretation": (
+                "Вероятная тенденция — сохранение стабильности за счёт внешних ресурсов, "
+                "но при этом сохраняется риск потери независимости и иллюзии достатка."
+            ),
+        }
+    ]
+
+    assert validate_card_meaning_polarity(answers, facts) == []
 
 
 def test_position_tension_is_not_suppressed_by_generic_contextual_word_overlap():
@@ -355,24 +461,15 @@ def test_suit_validator_resolves_each_supported_russian_suit_alias(card_ids, sui
 def test_distribution_validator_parses_russian_counts_from_eleven_through_fourteen(
     count_word, count
 ):
-    majors = [
-        {"arcana": "major", "number": None, "rank": None} for _ in range(count - 1)
-    ]
+    majors = [{"arcana": "major", "number": None, "rank": None} for _ in range(count - 1)]
     courts = [
         {"arcana": "minor", "number": None, "rank": "lord", "suit": "coins"}
         for _ in range(count - 1)
     ]
-    coins = [
-        {"arcana": "minor", "number": 2, "rank": None, "suit": "coins"}
-        for _ in range(count)
-    ]
+    coins = [{"arcana": "minor", "number": 2, "rank": None, "suit": "coins"} for _ in range(count)]
 
-    assert validate_distribution_claims(
-        f"В раскладе {count_word} Старших арканов.", majors
-    )
-    assert validate_distribution_claims(
-        f"В раскладе {count_word} придворных карт.", courts
-    )
+    assert validate_distribution_claims(f"В раскладе {count_word} Старших арканов.", majors)
+    assert validate_distribution_claims(f"В раскладе {count_word} придворных карт.", courts)
     assert validate_distribution_claims(f"В раскладе {count_word} карт масти Монет.", coins) == []
 
 
@@ -532,6 +629,34 @@ def test_position_alignment_checks_obstacle_help_and_goal_roles():
     assert any("не раскрывает цель или направление" in item for item in flags)
 
 
+def test_connection_contract_does_not_become_a_goal_position_from_its_negation():
+    facts = {
+        "positions": [
+            {
+                "position_id": "connection",
+                "position_title": "Что вас связывает",
+                "position_focus": (
+                    "Общее, на чём держится связь. Не утверждай взаимность, общую цель, "
+                    "интерес или договорённость как факт."
+                ),
+                "orientation": "upright",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "connection",
+        "position_fit": "fit",
+        "interpretation": (
+            "Возможная общая тема — совместный выбор направления общения и планирование "
+            "следующих шагов. Это стоит сверить с реальным диалогом."
+        ),
+    }
+
+    flags = validate_position_alignment([answer], facts)
+
+    assert not any("не раскрывает цель или направление" in item for item in flags)
+
+
 def test_help_position_accepts_constructive_step_when_card_has_only_risks():
     facts = build_reading_facts(
         [{"position_n": 1, "card_id": "teacups_lord", "reversed": True}],
@@ -582,6 +707,32 @@ def test_help_position_accepts_action_to_resist_negative_card_influence():
     flags = validate_position_alignment([answer], facts)
 
     assert not any("не назван конкретный ресурс" in item for item in flags)
+
+
+def test_help_position_accepts_constructive_action_for_conflict_card():
+    facts = build_reading_facts(
+        [{"position_n": 1, "card_id": "quills_05", "reversed": False}],
+        positions=[
+            {
+                "n": 1,
+                "id": "position_1",
+                "title": "Что помогает",
+                "meaning": "Ресурсы, навыки, поддержка.",
+            }
+        ],
+    )
+    answer = {
+        "position_id": "position_1",
+        "position_fit": "fit",
+        "interpretation": (
+            "Конфликт и победа любой ценой могут мешать конструктивному диалогу. "
+            "Полезно заранее договориться о честных правилах обсуждения и искать "
+            "решение без унижения чьей-либо позиции."
+        ),
+    }
+
+    assert validate_position_contract_conflicts([answer], facts) == []
+    assert validate_person_state_qualification([answer], facts) == []
 
 
 def test_position_alignment_does_not_treat_what_pleases_as_a_help_resource_position():
@@ -749,6 +900,47 @@ def test_hidden_resources_in_foundation_meaning_do_not_turn_it_into_a_help_posit
     assert "Назови конкретный ресурс или поддержку" not in focus
 
 
+def test_obstacle_focus_does_not_instruct_writer_to_deny_obstacle_for_positive_cards():
+    focus = _position_reading_focus(
+        "Что мешает?",
+        "Ясность, успех и тепло: ситуация становится понятной и светлой.",
+    )
+
+    assert "теневая сторона, избыток или перекос" in focus
+    assert "отсутствие серьёзной помехи" not in focus
+
+
+def test_hidden_opportunity_focus_requires_a_constructive_opportunity_not_an_obstacle():
+    focus = _position_reading_focus(
+        "Скрытая возможность",
+        "Нетерпение и пустые усилия; нужно пересмотреть стратегию.",
+    )
+
+    assert "конструктивную возможность" in focus
+    assert "описание препятствия" in focus
+
+
+def test_connection_focus_requires_a_qualified_shared_theme_not_one_persons_private_problem():
+    focus = _position_reading_focus(
+        "Что вас связывает",
+        "Страх и внутренние ограничения мешают увидеть путь.",
+    )
+
+    assert "возможная общая тема —" in focus.casefold()
+    assert "не утверждай взаимность" in focus.casefold()
+    assert "проблемой только одного человека" in focus
+    assert "не называй это тем, что вас объединяет" in focus
+    assert "position_fit=unclear" in focus
+
+
+def test_basis_and_environment_focus_preserve_their_celtic_cross_roles():
+    basis = _position_reading_focus("Основа", "Фундамент ситуации.")
+    environment = _position_reading_focus("Окружение", "Люди и обстоятельства вокруг.")
+
+    assert "в хронологическое прошлое" in basis
+    assert "качество окружения на самого пользователя" in environment
+
+
 def test_month_position_does_not_require_a_lexical_role_marker():
     facts = build_reading_facts(
         [{"position_n": 1, "card_id": "maj_11_justice", "reversed": True}],
@@ -761,6 +953,10 @@ def test_month_position_does_not_require_a_lexical_role_marker():
             }
         ],
     )
+    month_focus = _position_reading_focus("Месяц 3", "Тема третьего месяца годового цикла.")
+    assert "символическую тенденцию" in month_focus
+    assert "встречу, новость, приглашение" in month_focus
+    assert "состояние или тенденцию этого месяца" in facts["positions"][0]["response_contract"]
     answer = {
         "position_id": "position_1",
         "position_fit": "tension",
@@ -916,11 +1112,28 @@ def test_position_focus_adds_specific_rules_for_obstacle_and_yes_no_positions():
     obstacle = resolve_spread_positions("three_situation_obstacle_advice")[1]["reading_focus"]
     yes_no = resolve_spread_positions("yes_no_3")[2]["reading_focus"]
     helps = resolve_spread_positions("career_5")[1]["reading_focus"]
+    result = resolve_spread_positions("career_5")[4]["reading_focus"]
+    past = resolve_spread_positions("three_ppf")[0]["reading_focus"]
+    connection = resolve_spread_positions("relationship_7")[2]["reading_focus"]
+    partner = resolve_spread_positions("relationship_7")[1]["reading_focus"]
+    custom_month = _position_reading_focus("Март", "Основная тема месяца.")
     single_yes_no = resolve_spread_positions("yes_no_1")[0]["reading_focus"]
-    assert "не придумывай" in obstacle.lower()
+    assert "без домысла" in obstacle.lower()
     assert "yes_no" in yes_no
     assert "ресурс" in helps
-    assert "конструктивный шаг" in helps
+    assert "одно конкретное действие" in helps
+    assert "замечать чужое влияние" not in helps
+    assert "принимать решение самостоятельно" not in helps
+    assert "практический подход" not in result
+    assert "предшествующий опыт" not in past
+    assert "символическая тема прошлого —" in past.casefold()
+    assert "возможная общая тема —" in connection.casefold()
+    assert "не утверждай взаимность" in connection.casefold()
+    assert "возможная общая тема —" in connection.casefold()
+    assert "не пиши «вас связывает»" in connection.casefold()
+    assert "возможную тему для сверки" in partner
+    assert "возможно, карта описывает" in partner.casefold()
+    assert "состояние месяца" in custom_month
     assert "полю yes_no" in single_yes_no
 
 
@@ -930,8 +1143,93 @@ def test_position_response_contract_defines_the_direct_answer_type():
     assert "конструктивный шаг" in help_contract
     assert "не представляй саму слабость как ресурс" in help_contract
     assert "источник дистанции" in _position_response_contract("Что вас разделяет")
+    connection_contract = _position_response_contract("Что вас связывает")
+    assert "возможная общая тема —" in connection_contract.casefold()
+    assert "не утверждай взаимность" in connection_contract.casefold()
+    assert "не подменяй её страхом" in connection_contract
+    assert "position_fit=unclear" in connection_contract
+    assert "НЕ начинай с «Возможная общая тема»" in connection_contract
+    assert "реальную общую точку" not in connection_contract
+    assert "возможная общая тема —" in connection_contract.casefold()
+    assert "конструктивную возможность" in _position_response_contract("Скрытая возможность")
+    assert "теневую сторону" in _position_response_contract("Что мешает")
+    assert "фундаментальное условие" in _position_response_contract("Основа")
+    assert "внешних людей и обстоятельств" in _position_response_contract("Окружение")
     assert "состояние или тенденцию этого месяца" in _position_response_contract("Март")
     assert "практический шаг" in _position_response_contract("Совет")
+    result_contract = _position_response_contract("Результат")
+    assert "вероятную тенденцию" in result_contract
+    assert "практический шаг" not in result_contract
+    past_contract = _position_response_contract("Прошлое пары")
+    assert "символическая тема прошлого —" in past_contract.casefold()
+    assert "не реконструируй реальные эпизоды" in past_contract
+    assert "предшествующий контекст или опыт" not in past_contract
+    partner_contract = _position_response_contract("Партнёр")
+    assert "возможную тему чувств" in partner_contract
+    assert "не утверждая их как факт" in partner_contract
+    current_contract = _position_response_contract("Где вы сейчас")
+    assert "возможная тема текущего положения —" in current_contract.casefold()
+    assert "возможно, карта описывает" in partner_contract.casefold()
+    separation_contract = _position_response_contract("Что вас разделяет")
+    assert "возможный источник дистанции —" in separation_contract.casefold()
+
+
+def test_connection_uncertainty_fallback_does_not_invent_shared_ground():
+    from app.services.structured_reading import _connection_uncertainty_fallback
+
+    result = _connection_uncertainty_fallback(
+        "Ограничения во многом внутренние; путь есть, но страх мешает его увидеть."
+    )
+
+    assert "страх мешает его увидеть" in result
+    assert "не даёт достаточной опоры" in result
+    assert "тем, что вас объединяет" in result
+    assert "Возможная общая тема" not in result
+
+
+def test_monthly_contract_anchors_learning_question_without_inventing_card_content():
+    contract = _monthly_question_contract(
+        "Как может меняться мой подход к обучению в течение года?"
+    )
+
+    assert "в каждом месяце явно свяжи тему карты с учебным процессом" in contract.casefold()
+    assert "с учебным процессом" in contract
+    assert "только аспект, который поддержан значением карты" in contract
+    assert "обозначь это ограничение" in contract
+    assert _monthly_question_contract("Как изменится моя работа?") == ""
+
+
+def test_monthly_question_alignment_flags_generic_months_but_accepts_learning_anchor():
+    facts = {
+        "question": "Как может меняться мой подход к обучению в течение года?",
+        "positions": [
+            {
+                "position_id": "month_1",
+                "position_title": "Месяц 1",
+                "position_focus": "Месяц 1. Основная тема и подсказка на месяц.",
+            },
+            {
+                "position_id": "month_2",
+                "position_title": "Февраль",
+                "position_focus": "Февраль. Основная тема и подсказка на месяц.",
+            },
+        ],
+    }
+    answers = [
+        {
+            "position_id": "month_1",
+            "interpretation": "Тема месяца — внутренняя стойкость и терпение.",
+        },
+        {
+            "position_id": "month_2",
+            "interpretation": "В освоении материала помогает командная практика и обратная связь.",
+        },
+    ]
+
+    issues = validate_monthly_question_alignment(answers, facts)
+
+    assert len(issues) == 1
+    assert issues[0]["position_id"] == "month_1"
 
 
 def test_structured_position_composes_core_claim_and_position_answer():
@@ -951,6 +1249,25 @@ def test_structured_position_composes_core_claim_and_position_answer():
         "В вопросе о работе это указывает на возможность опереться на конкретные навыки. "
         "Такой подход помогает оценить доступные ресурсы без поспешных выводов."
     )
+
+
+def test_structured_position_migrates_legacy_interpretation_to_position_answer():
+    legacy_text = (
+        "Символическая тема прошлого — разлад или выбор под влиянием страха. "
+        "Это состояние могло повлиять на нынешнюю ситуацию."
+    )
+    position = StructuredPosition.model_validate(
+        {
+            "position_id": "position_1",
+            "card_id": "maj_06_lovers",
+            "orientation": "upright",
+            "interpretation": legacy_text,
+            "position_fit": "fit",
+        }
+    )
+
+    assert position.position_answer == legacy_text
+    assert position.interpretation == legacy_text
 
 
 def test_structured_reading_composes_synthesis_from_independent_themes():
@@ -977,13 +1294,279 @@ def test_structured_reading_composes_synthesis_from_independent_themes():
                     "Это поддерживает спокойный и последовательный подход."
                 ),
                 position_fit="fit",
-            )
+            ),
         ],
         synthesis_positions=["position_1", "position_2"],
         advice="Сопоставьте доступные факты.",
     )
     assert reading.synthesis == (
-        "В раскладе соседствуют темы «практическая устойчивость» и «внутренняя собранность»."
+        "В раскладе одновременно заметны темы «практическая устойчивость» и "
+        "«внутренняя собранность». Их стоит рассматривать как самостоятельные стороны "
+        "вопроса и сверять с реальными обстоятельствами."
+    )
+
+
+def test_neutral_synthesis_uses_question_and_position_titles_when_replacing_story():
+    reading = StructuredReading(
+        positions=[
+            StructuredPosition(
+                position_id="position_1",
+                card_id="maj_06_lovers",
+                orientation="reversed",
+                core_claim="разлад и неверный выбор",
+                position_answer="Символическая тема прошлого — разлад и колебания.",
+                position_fit="fit",
+            ),
+            StructuredPosition(
+                position_id="position_2",
+                card_id="candles_03",
+                orientation="reversed",
+                core_claim="задержки и разочарование в плане",
+                position_answer="Планы могут буксовать из-за неверных расчётов.",
+                position_fit="fit",
+            ),
+        ],
+        synthesis_positions=["position_1", "position_2"],
+        synthesis="Исходный причинный сюжет.",
+        advice="Перепроверьте условия перед разговором.",
+    )
+
+    result = reading.neutral_synthesis(
+        {
+            "question": "Что важно учесть перед разговором?",
+            "positions": [
+                {"position_id": "position_1", "position_title": "Прошлое"},
+                {"position_id": "position_2", "position_title": "Настоящее"},
+            ],
+        }
+    )
+
+    assert "перед разговором" in result
+    assert "«Прошлое» — разлад и неверный выбор" in result
+    assert "«Настоящее» — задержки и разочарование в плане" in result
+    assert "одна не доказывает причину другой" in result
+
+
+def test_neutral_synthesis_uses_temporal_roles_instead_of_a_flat_card_list():
+    reading = StructuredReading(
+        positions=[
+            StructuredPosition(
+                position_id="past",
+                card_id="coins_08",
+                orientation="reversed",
+                core_claim="рутина и незавершённость",
+                position_answer="Тема прошлого — рутина и незавершённость.",
+                position_fit="fit",
+            ),
+            StructuredPosition(
+                position_id="present",
+                card_id="maj_08_strength",
+                orientation="upright",
+                core_claim="мужество и мягкая сила",
+                position_answer="Сейчас важны мужество и мягкая сила.",
+                position_fit="fit",
+            ),
+            StructuredPosition(
+                position_id="future",
+                card_id="candles_08",
+                orientation="upright",
+                core_claim="ускорение и новости",
+                position_answer="Дальше возможны ускорение и новости.",
+                position_fit="fit",
+            ),
+        ],
+        synthesis_positions=["past", "present", "future"],
+        synthesis="Исходный причинный сюжет.",
+        advice="Определите один посильный шаг.",
+    )
+
+    result = reading.neutral_synthesis(
+        {
+            "question": "Как изменится мой творческий процесс после перерыва?",
+            "positions": [
+                {"position_id": "past", "position_title": "Прошлое"},
+                {"position_id": "present", "position_title": "Настоящее"},
+                {"position_id": "future", "position_title": "Будущее"},
+            ],
+        }
+    )
+
+    assert "временная линия даёт три ориентира" in result
+    assert "в прошлом" not in result
+    assert "прошлый опыт, текущее положение и возможную тенденцию" in result
+    assert validate_synthesis_causal_overreach(result) == []
+
+
+def test_neutral_synthesis_labels_yearly_months_as_observation_themes():
+    reading = StructuredReading(
+        positions=[
+            StructuredPosition(
+                position_id="month_1",
+                card_id="coins_09",
+                orientation="reversed",
+                core_claim="зависимость и показная роскошь",
+                position_answer="Тема января — зависимость и показная роскошь.",
+                position_fit="fit",
+            ),
+            StructuredPosition(
+                position_id="month_7",
+                card_id="wands_10",
+                orientation="upright",
+                core_claim="перегрузка и потеря баланса",
+                position_answer="Тема июля — перегрузка и потеря баланса.",
+                position_fit="fit",
+            ),
+            StructuredPosition(
+                position_id="year",
+                card_id="maj_20_judgement",
+                orientation="upright",
+                core_claim="прояснение и разумный выбор",
+                position_answer="Тема года — прояснение и разумный выбор.",
+                position_fit="fit",
+            ),
+        ],
+        synthesis_positions=["month_1", "month_7", "year"],
+        synthesis="Исходный причинный сюжет.",
+        advice="Наблюдайте за привычками.",
+    )
+
+    result = reading.neutral_synthesis(
+        {
+            "question": "Какие привычки стоит постепенно пересмотреть в течение года?",
+            "positions": [
+                {"position_id": "month_1", "position_title": "Месяц 1"},
+                {"position_id": "month_7", "position_title": "Месяц 7"},
+                {"position_id": "year", "position_title": "Тема года"},
+            ],
+        }
+    )
+
+    assert "Годовой обзор" in result
+    assert "темы для наблюдения в соответствующие периоды" in result
+    assert validate_synthesis_causal_overreach(result) == []
+
+
+def test_neutral_synthesis_avoids_causal_words_in_question_and_position_titles():
+    reading = StructuredReading(
+        positions=[
+            StructuredPosition(
+                position_id="help",
+                card_id="teacups_lord",
+                orientation="reversed",
+                core_claim="самостоятельность и эмоциональная ясность",
+                position_answer="Полезно принимать решения самостоятельно.",
+                position_fit="fit",
+            ),
+            StructuredPosition(
+                position_id="opportunity",
+                card_id="coins_06",
+                orientation="upright",
+                core_claim="щедрость и справедливый обмен",
+                position_answer="Справедливый обмен поддерживает взаимодействие.",
+                position_fit="fit",
+            ),
+        ],
+        synthesis_positions=["help", "opportunity"],
+        synthesis="Исходный причинный сюжет.",
+        advice="Обсудите распределение задач.",
+    )
+
+    result = reading.neutral_synthesis(
+        {
+            "question": "Что поможет наладить взаимодействие в небольшой команде?",
+            "positions": [
+                {"position_id": "help", "position_title": "Что помогает"},
+                {"position_id": "opportunity", "position_title": "Скрытая возможность"},
+            ],
+        }
+    )
+
+    assert "взаимодействие в небольшой команде" in result
+    assert "«Опора» — самостоятельность и эмоциональная ясность" in result
+    assert validate_synthesis_causal_overreach(result) == []
+
+
+def test_structured_reading_preserves_writer_authored_synthesis():
+    reading = StructuredReading(
+        positions=[
+            StructuredPosition(
+                position_id="past",
+                card_id="coins_08",
+                orientation="reversed",
+                core_claim="рутина и незавершённость",
+                position_answer=(
+                    "Работа над навыком могла превратиться в повторение без заметного роста."
+                ),
+                position_fit="fit",
+            ),
+            StructuredPosition(
+                position_id="future",
+                card_id="candles_08",
+                orientation="upright",
+                core_claim="ускорение и новости",
+                position_answer=(
+                    "Дальше возможен более быстрый темп и необходимость быстро "
+                    "отвечать на изменения."
+                ),
+                position_fit="fit",
+            ),
+        ],
+        synthesis_positions=["past", "future"],
+        synthesis=(
+            "После периода повторяющейся работы расклад допускает более быстрый темп "
+            "и новые задачи. Сейчас полезнее подготовить рабочий процесс, чем пытаться "
+            "заранее угадать конкретные события."
+        ),
+        advice="Заранее определите, какие задачи можно упростить.",
+    )
+
+    assert reading.synthesis.startswith("После периода повторяющейся работы")
+    assert "соседствуют темы" not in reading.synthesis
+
+
+def test_synthesis_causal_overreach_blocks_cross_position_storytelling():
+    issue = validate_synthesis_causal_overreach(
+        "Прошлое с разладом привело к нынешней задержке, а стойкость позволит выйти из неё."
+    )
+    assert len(issue) == 1
+    assert "неподтверждённую причинную" in issue[0]["reason"]
+    for text in (
+        "Внутренняя стойкость помогает сдерживать импульсы, а затем события ускоряются.",
+        "Сомнения провоцируют сопротивление завершению старого этапа.",
+        "Текущая стабильность позволяет начать проект, а итогом станет ясная система.",
+        "Решительность способна преодолеть эти барьеры и дать качественный итог.",
+        "Прошлое застоя готовит почву для будущего ускорения.",
+        "Надежды на стабильность находятся под влиянием застревания в прошлом.",
+        "В перспективе видится путь к уверенности через личный пример.",
+        "Без пересмотра стратегии вдохновение может быстро угаснуть.",
+        "Сомнения перерастают в недоверие и мешают увидеть реальные возможности.",
+        "Прошлые сомнения влияют на нынешние расчёты.",
+        "В начале года возможны сомнения, за которыми последует пересмотр планов.",
+        "Прошлые колебания создают риск будущего срыва.",
+        "Внутренняя стойкость может проявиться через ускорение темпа работы.",
+        (
+            "В перспективе возможен момент подведения итогов, открывающий шанс начать общение "
+            "с чистого листа."
+        ),
+        "Возможность построить взаимодействие через справедливый обмен ресурсами.",
+        "Взаимодействие может улучшиться, если вы начнёте строить отношения на честном обмене.",
+        "Умеренность предлагает путь через спокойное смешение противоположностей.",
+        "Текущая усталость усугубляется податливостью чужому влиянию.",
+        "Прошлый опыт сейчас проявляется как неуверенность в собственных решениях.",
+        "Если не учесть риски, возможно развитие ситуации через нетерпение.",
+        "Умеренность предлагает путь к балансу через спокойное смешение противоположностей.",
+        "Ситуацию можно изменить через установление новых границ.",
+    ):
+        assert validate_synthesis_causal_overreach(text)
+
+
+def test_synthesis_causal_overreach_accepts_grounded_thematic_contrast():
+    assert (
+        validate_synthesis_causal_overreach(
+            "В раскладе сталкиваются стремление к устойчивости и желание перемен. "
+            "Обе темы важны для выбора дальнейшего направления."
+        )
+        == []
     )
 
 
@@ -1002,7 +1585,7 @@ def test_response_schema_requests_only_compact_position_fit_self_audit():
         assert item["properties"]["card_id"]["enum"] == [fact["card_id"]]
         assert item["properties"]["orientation"]["enum"] == [fact["orientation"]]
         assert item["properties"]["position_fit"]["enum"] == ["fit", "tension", "unclear"]
-        assert item["properties"]["position_answer"]["minLength"] == 80
+        assert item["properties"]["position_answer"]["minLength"] == 45
         assert item["properties"]["position_answer"]["maxLength"] == 260
         assert "core_claim" not in item["properties"]
         assert "nuance" not in item["properties"]
@@ -1010,6 +1593,9 @@ def test_response_schema_requests_only_compact_position_fit_self_audit():
         assert "position_reason" not in item["properties"]
         assert "ending_target" not in item["properties"]
     assert "uncertainties" not in schema["properties"]
+    assert "synthesis" in schema["required"]
+    assert schema["properties"]["synthesis"]["minLength"] == 45
+    assert schema["properties"]["synthesis"]["maxLength"] == _field_budgets()["synthesis_schema"]
 
     other_facts = build_reading_facts(sample_draws())
     other_schema = _response_schema(other_facts)
@@ -1185,6 +1771,7 @@ def test_structured_flags_separate_blockers_from_story_information(monkeypatch):
         "uncertainties": [],
     }
     calls = []
+
     def fake_chat(self, messages, *, schema=None):
         calls.append(schema)
         if len(calls) == 1:
@@ -1430,7 +2017,35 @@ def test_position_causal_validator_blocks_unsupported_links_but_allows_card_mean
     }
 
 
-def test_pipeline_repairs_causal_synthesis_without_rewriting_other_fields(monkeypatch):
+@pytest.mark.parametrize(
+    "interpretation",
+    [
+        "Стоит проверить, не мешает ли желание стабильности открытому обмену.",
+        "Обсудите, насколько стремление к порядку не мешает живому диалогу.",
+    ],
+)
+def test_position_causal_validator_ignores_negative_questions_about_possible_obstacles(
+    interpretation,
+):
+    facts = {
+        "positions": [
+            {
+                "position_id": "partner",
+                "position_title": "Партнёр",
+                "meaning": "Стабильность, порядок и стремление сохранить достигнутое.",
+            }
+        ]
+    }
+
+    assert (
+        validate_position_causal_claims(
+            [{"position_id": "partner", "interpretation": interpretation}], facts
+        )
+        == []
+    )
+
+
+def test_pipeline_keeps_causal_synthesis_as_diagnostic_only(monkeypatch):
     draws = sample_draws()
     response = {
         "positions": [
@@ -1438,10 +2053,10 @@ def test_pipeline_repairs_causal_synthesis_without_rewriting_other_fields(monkey
                 "position_id": position["id"],
                 "card_id": draw["card_id"],
                 "orientation": "reversed" if draw["reversed"] else "upright",
-                    "interpretation": (
-                        f"Позиция {position['n']}: значение карты важно для вопроса. "
-                        "Дополнительно карта раскрывает отдельный нюанс этой темы."
-                    ),
+                "interpretation": (
+                    f"Позиция {position['n']}: значение карты важно для вопроса. "
+                    "Дополнительно карта раскрывает отдельный нюанс этой темы."
+                ),
                 "position_fit": "fit",
                 "position_reason": "Значение карты отвечает смыслу этой позиции.",
                 "ending_target": "",
@@ -1468,13 +2083,13 @@ def test_pipeline_repairs_causal_synthesis_without_rewriting_other_fields(monkey
     result = interpret_structured_reading(
         {"question": "Как разобраться в ситуации?", "draws": draws, "deck": "jane_austen"}
     )
-    assert result["calls"] == 2
-    assert len(calls) == 2
-    assert result["structured"]["synthesis"] == "В раскладе соседствуют тревога и желание перемен."
-    assert not any("причинно-следственной связью" in flag for flag in result["flags"])
+    assert result["calls"] == 1
+    assert len(calls) == 1
+    assert result["structured"]["synthesis"] == "Тревога приведёт к отказу от плана."
+    assert not any(item["code"] == "synthesis_causality" for item in result["flag_details"])
 
 
-def test_pipeline_regenerates_fields_that_reach_schema_length_caps(monkeypatch):
+def test_pipeline_does_not_make_second_call_for_schema_length_cap(monkeypatch):
     draws = sample_draws()
     initial = {
         "positions": [
@@ -1482,7 +2097,7 @@ def test_pipeline_regenerates_fields_that_reach_schema_length_caps(monkeypatch):
                 "position_id": position["id"],
                 "card_id": draw["card_id"],
                 "orientation": "reversed" if draw["reversed"] else "upright",
-                "position_answer": (
+                "interpretation": (
                     f"В этой позиции карта описывает отдельный аспект вопроса "
                     f"номер {position['n']}. Дополнительно она указывает на важный нюанс "
                     "этой темы без категоричного прогноза."
@@ -1516,11 +2131,14 @@ def test_pipeline_regenerates_fields_that_reach_schema_length_caps(monkeypatch):
     result = interpret_structured_reading(
         {"question": "Как разобраться в ситуации?", "draws": draws, "deck": "jane_austen"}
     )
-    assert result["calls"] == 2
-    assert len(calls) == 2
-    assert result["structured"]["synthesis"].startswith("В раскладе соседствуют")
-    assert result["structured"]["advice"].startswith("Сопоставьте доступные факты")
-    assert not any("оборванный фрагмент" in flag for flag in result["flags"])
+    assert result["calls"] == 1
+    assert len(calls) == 1
+    assert result["structured"]["synthesis"].startswith("В раскладе выделяются")
+    assert (
+        result["structured"]["advice"]
+        != "Сопоставьте доступные факты и выберите один последовательный шаг."
+    )
+    assert result.get("repair_trace", []) == []
 
 
 def test_v2_catalog_accepts_twelve_positions_and_rejects_non_selectable_technique():
@@ -1548,10 +2166,10 @@ def test_writer_receives_v2_model_context_and_background_but_no_counters(monkeyp
                 "position_id": position["id"],
                 "card_id": draw["card_id"],
                 "orientation": "upright",
-                    "interpretation": (
-                        "Карта показывает отдельный аспект ситуации. "
-                        "Дополнительно она помогает точнее рассмотреть этот вопрос."
-                    ),
+                "interpretation": (
+                    "Карта показывает отдельный аспект ситуации. "
+                    "Дополнительно она помогает точнее рассмотреть этот вопрос."
+                ),
                 "position_fit": "fit",
                 "position_reason": "Значение карты отвечает смыслу этой позиции.",
                 "ending_target": "",
@@ -1724,10 +2342,10 @@ def test_structured_pipeline_makes_one_schema_call_and_renders_all_cards(monkeyp
                 "position_id": position["id"],
                 "card_id": draw["card_id"],
                 "orientation": "reversed" if draw["reversed"] else "upright",
-                    "interpretation": (
-                        f"Интерпретация позиции {position['n']}. "
-                        "Второе предложение раскрывает её значение для вопроса."
-                    ),
+                "interpretation": (
+                    f"Интерпретация позиции {position['n']}. "
+                    "Второе предложение раскрывает её значение для вопроса."
+                ),
                 "position_fit": "fit",
                 "position_reason": "Значение карты прямо отвечает роли позиции.",
                 "ending_target": "",
@@ -1852,13 +2470,19 @@ def test_sanitizer_removes_dangling_model_fragments_without_cutting_full_sentenc
 def test_position_completeness_rejects_bare_bold_thesis_before_rendering():
     assert validate_position_completeness("**пауза и смена угла зрения**")
     assert validate_position_completeness("**пауза и смена угла зрения**.")
-    assert validate_position_completeness(
-        "**пауза и смена угла зрения**. Это помогает пересмотреть ситуацию."
-    ) == []
-    assert validate_position_completeness(
-        "**пауза и смена угла зрения**. Это помогает пересмотреть ситуацию. "
-        "Второе наблюдение раскрывает дополнительный нюанс карты."
-    ) == []
+    assert (
+        validate_position_completeness(
+            "**пауза и смена угла зрения**. Это помогает пересмотреть ситуацию."
+        )
+        == []
+    )
+    assert (
+        validate_position_completeness(
+            "**пауза и смена угла зрения**. Это помогает пересмотреть ситуацию. "
+            "Второе наблюдение раскрывает дополнительный нюанс карты."
+        )
+        == []
+    )
 
 
 def test_ending_target_prefers_a_card_keyword_already_present_in_interpretation():
@@ -1945,7 +2569,8 @@ def test_structured_pipeline_supports_six_card_day_spread(monkeypatch):
         assert "core_claim" not in item_schemas[0]["properties"]
         assert schema["properties"]["synthesis_positions"]["minItems"] == 2
         assert schema["properties"]["synthesis_positions"]["maxItems"] == 3
-        assert "synthesis" not in schema["properties"]
+        assert "synthesis" in schema["properties"]
+        assert "synthesis" in schema["required"]
         assert schema["properties"]["advice"]["maxLength"] == 350
         return json.dumps(response, ensure_ascii=False)
 
@@ -1966,7 +2591,7 @@ def test_structured_pipeline_supports_six_card_day_spread(monkeypatch):
     assert "Сюжетный слой" in result["story_report"]
 
 
-def test_pipeline_repairs_only_the_field_with_a_false_numeric_claim(monkeypatch):
+def test_pipeline_keeps_false_numeric_claim_blocked_without_auto_repair(monkeypatch):
     draws = sample_draws()
     initial = {
         "positions": [
@@ -1977,10 +2602,10 @@ def test_pipeline_repairs_only_the_field_with_a_false_numeric_claim(monkeypatch)
                 "interpretation": (
                     "Число 4 повторяется и становится главным мотивом."
                     if position["n"] == 2
-                        else (
-                            f"Позиция {position['n']} раскрывает отдельную сторону вопроса. "
-                            "Дополнительно карта указывает на важный нюанс."
-                        )
+                    else (
+                        f"Позиция {position['n']} раскрывает отдельную сторону вопроса. "
+                        "Дополнительно карта указывает на важный нюанс."
+                    )
                 ),
                 "position_fit": "fit",
                 "position_reason": "Значение карты прямо отвечает роли позиции.",
@@ -2008,14 +2633,14 @@ def test_pipeline_repairs_only_the_field_with_a_false_numeric_claim(monkeypatch)
     result = interpret_structured_reading(
         {"question": "Что будет?", "draws": draws, "deck": "jane_austen"}
     )
-    assert result["calls"] == 2
-    assert len(calls) == 2
-    assert len(result["raw_model_responses"]) == 2
-    assert "Число 4 повторяется" not in result["text"]
-    assert not any("число 4" in flag.lower() for flag in result["flags"])
+    assert result["calls"] == 1
+    assert len(calls) == 1
+    assert len(result["raw_model_responses"]) == 1
+    assert "Число 4 повторяется" in result["text"]
+    assert any(flag["severity"] == "blocker" for flag in result["flag_details"])
 
 
-def test_pipeline_uses_independent_auditor_repairs_and_rechecks(monkeypatch):
+def test_pipeline_uses_independent_auditor_with_one_targeted_repair(monkeypatch):
     draws = sample_draws()
     initial = {
         "positions": [
@@ -2023,7 +2648,7 @@ def test_pipeline_uses_independent_auditor_repairs_and_rechecks(monkeypatch):
                 "position_id": position["id"],
                 "card_id": draw["card_id"],
                 "orientation": "reversed" if draw["reversed"] else "upright",
-                "position_answer": (
+                "interpretation": (
                     "Это указывает на отдельную сторону вопроса в текущем положении. "
                     "Дополнительно карта предлагает рассмотреть её без поспешных выводов."
                 ),
@@ -2089,16 +2714,17 @@ def test_pipeline_uses_independent_auditor_repairs_and_rechecks(monkeypatch):
             "deck": "jane_austen",
             "runtime_settings": {
                 "ollama_chat_model": "writer-model",
+                "critic_enabled": True,
                 "ollama_audit_model": "critic-model",
                 "capture_audit_trace": True,
             },
         }
     )
 
-    assert len(calls) == 5
-    assert result["calls"] == 5
-    assert "Карта описывает самостоятельный взгляд на ситуацию" in result["text"]
-    assert not any("Независимый аудит" in flag for flag in result["flags"])
+    assert len(calls) == 2
+    assert result["calls"] == 2
+    assert "Это указывает на отдельную сторону вопроса" in result["text"]
+    assert any(item["code"] == "independent_audit_review" for item in result["flag_details"])
     writer_payload_text = message_bodies[0][1]["content"].split(
         "Фон расклада — готовая справочная формулировка, если порог сработал.\n", 1
     )[1]
@@ -2126,19 +2752,12 @@ def test_pipeline_uses_independent_auditor_repairs_and_rechecks(monkeypatch):
     assert "сопровождаемый новостями и быстрыми решениями" in critic_instructions
     assert "если продолжать цепляться за старое, кризис может затянуться" in critic_instructions
     assert "самолюбие мешает увидеть реальную картину успеха" in critic_instructions
-    assert [item["stage"] for item in result["audit_trace"]] == [
-        "initial",
-        "post_repair",
-        "final_check",
-    ]
+    assert [item["stage"] for item in result["audit_trace"]] == ["initial"]
     assert result["audit_trace"][0]["system_prompt"]
-    assert len(result["repair_trace"]) == 2
-    assert result["repair_trace"][0]["user_prompt"]
-    assert "удали его полностью" in result["repair_trace"][0]["user_prompt"]
-    assert result["repair_trace"][1]["stage"] == "critic_suggested_rewrite"
+    assert not result.get("repair_trace")
 
 
-def test_pipeline_blocks_when_targeted_repair_fails(monkeypatch):
+def test_pipeline_does_not_run_repair_when_critic_reports_blocker(monkeypatch):
     draws = sample_draws()
     initial = {
         "positions": [
@@ -2165,9 +2784,9 @@ def test_pipeline_blocks_when_targeted_repair_fails(monkeypatch):
                         {
                             "field": "position_situation",
                             "kind": "wrong_card_meaning",
-                                "confidence": "high",
+                            "confidence": "high",
                             "excerpt": "отдельная сторона вопроса",
-                                "basis": build_reading_facts(draws)["positions"][0]["meaning"],
+                            "basis": build_reading_facts(draws)["positions"][0]["meaning"],
                             "reason": "значение карты не раскрыто",
                             "suggested_rewrite": "",
                         }
@@ -2175,7 +2794,10 @@ def test_pipeline_blocks_when_targeted_repair_fails(monkeypatch):
                 },
                 ensure_ascii=False,
             )
-        raise RuntimeError("synthetic repair outage")
+        return json.dumps(
+            {key: initial["positions"][0]["interpretation"] for key in schema["required"]},
+            ensure_ascii=False,
+        )
 
     monkeypatch.setattr(OllamaClient, "chat", fake_chat)
     result = interpret_structured_reading(
@@ -2185,19 +2807,1879 @@ def test_pipeline_blocks_when_targeted_repair_fails(monkeypatch):
             "deck": "jane_austen",
             "runtime_settings": {
                 "ollama_chat_model": "writer-model",
+                "critic_enabled": True,
                 "ollama_audit_model": "critic-model",
+                "capture_audit_trace": True,
             },
         }
     )
 
-    failed_repairs = [
-        item for item in result["flag_details"] if item["code"] == "repair_issue"
+    assert result["calls"] == 2  # writer + explicitly enabled critic; no repair call
+    assert not any(item["code"] == "repair_no_change" for item in result["flag_details"])
+    assert result.get("repair_trace", []) == []
+
+
+def test_review_only_position_flags_do_not_trigger_repair(monkeypatch):
+    draws = sample_draws()
+    initial = {
+        "positions": [
+            {
+                "position_id": position["id"],
+                "card_id": draw["card_id"],
+                "orientation": "reversed" if draw["reversed"] else "upright",
+                "interpretation": (
+                    "**отдельные темы** Нетерпение и вспыльчивость могут привести к тому, "
+                    "что обсуждение будет прервано. Это вероятная тенденция будущего."
+                ),
+                "position_fit": "fit",
+            }
+            for position, draw in zip(WHAT_WILL_HAPPEN_POSITIONS, draws, strict=True)
+        ],
+        "synthesis": "В раскладе соседствуют несколько самостоятельных тем.",
+        "advice": "Проверьте факты перед следующим шагом.",
+    }
+    calls = []
+
+    def fake_chat(self, messages, *, schema=None):
+        calls.append(schema)
+        return json.dumps(initial, ensure_ascii=False)
+
+    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
+    result = interpret_structured_reading(
+        {
+            "question": "Как будет развиваться разговор?",
+            "draws": draws,
+            "deck": "jane_austen",
+            "runtime_settings": {"ollama_chat_model": "writer-model"},
+        }
+    )
+
+    assert len(calls) == 1
+    assert result["calls"] == 1
+    assert not result.get("repair_trace")
+
+
+def test_saved_singlepass_run_position_causality_severity_regression():
+    runs_path = (
+        Path(__file__).resolve().parents[1]
+        / "benchmarks"
+        / "structured_quality_runs_2026-12-22_singlepass.jsonl"
+    )
+    records = [json.loads(line) for line in runs_path.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 25
+    severities = {"info": 0, "review": 0, "blocker": 0}
+    causal_count = 0
+
+    for record in records:
+        positions = resolve_spread_positions(record["spread_id"])
+        facts = build_reading_facts(
+            record["draws"],
+            positions=positions,
+            spread_id=record["spread_id"],
+        )
+        issues = validate_position_causal_claims(record["structured"]["positions"], facts)
+        causal_count += len(issues)
+        for issue in issues:
+            severities[position_causality_severity(issue, facts)] += 1
+
+    assert causal_count == 28
+    # One formerly-review causal phrase is directly grounded in the selected card's
+    # verified meaning, so the current severity policy correctly classifies it as info.
+    assert severities == {"info": 17, "review": 11, "blocker": 0}
+
+
+@pytest.mark.parametrize(
+    ("title", "meaning", "excerpt", "expected"),
+    [
+        (
+            "Прошлое",
+            "нетерпение и вспыльчивость",
+            "из-за нетерпения обсуждение прервано",
+            "review",
+        ),
+        (
+            "Настоящее",
+            "нетерпение и вспыльчивость",
+            "из-за нетерпения обсуждение прервано",
+            "review",
+        ),
+        (
+            "Будущее",
+            "нетерпение и вспыльчивость",
+            "из-за нетерпения обсуждение прервано",
+            "info",
+        ),
+        (
+            "Результат",
+            "нетерпение и вспыльчивость",
+            "из-за страха обсуждение прервано",
+            "review",
+        ),
+        (
+            "Что мешает",
+            "нетерпение и вспыльчивость",
+            "нетерпение мешает обсуждению",
+            "info",
+        ),
+        (
+            "Риск",
+            "нетерпение и вспыльчивость",
+            "из-за страха обсуждение прервано",
+            "review",
+        ),
+        (
+            "Совет",
+            "нетерпение и вспыльчивость",
+            "нетерпение мешает обсуждению",
+            "info",
+        ),
+    ],
+)
+def test_position_causality_severity_respects_position_role(title, meaning, excerpt, expected):
+    facts = {
+        "positions": [
+            {
+                "position_id": "p1",
+                "position_title": title,
+                "position_focus": title,
+                "response_contract": title,
+                "meaning": meaning,
+            }
+        ]
+    }
+    issue = {"position_id": "p1", "excerpt": excerpt}
+    assert position_causality_severity(issue, facts) == expected
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["Вы", "Партнёр", "Отношения", "Где я сейчас?", "Что вас связывает", "Вы / ваш подход"],
+)
+def test_person_or_relationship_state_positions_require_explicit_qualification(title):
+    facts = {
+        "positions": [
+            {"position_id": "position_1", "position_title": title, "meaning": "эмпатия и доброта"}
+        ]
+    }
+    answer = {
+        "position_id": "position_1",
+        "interpretation": "Вы проявляете эмпатию и доброту, создавая эмоциональную безопасность.",
+    }
+
+    issues = validate_person_state_qualification([answer], facts)
+
+    assert len(issues) == 1
+    assert issues[0]["position_id"] == "position_1"
+    assert "без явной оговорки" in issues[0]["reason"]
+
+
+@pytest.mark.parametrize(
+    "interpretation",
+    [
+        "Карта может указывать на стремление к близости; это не подтверждает чувства партнёра.",
+        "Возможно, вас связывает общая тема ответственности, но это стоит проверить в разговоре.",
+        "Возможно, здесь проявляется эмпатия одного из партнёров, но не обязательно обоих.",
+        "Стоит проверить, не описывает ли карта символическую возможность, а не факт отношений.",
+        (
+            "Возможно, карта описывает ситуацию, где партнёр держит благополучие на чужих "
+            "ресурсах. Стоит сверить это с тем, как он относится к вашим границам."
+        ),
+    ],
+)
+def test_person_or_relationship_state_positions_accept_qualified_language(interpretation):
+    facts = {
+        "question": "Что вас связывает в отношениях?",
+        "positions": [
+            {"position_id": "position_1", "position_title": "Партнёр", "meaning": "эмпатия"}
+        ]
+    }
+    answer = {"position_id": "position_1", "interpretation": interpretation}
+
+    assert validate_person_state_qualification([answer], facts) == []
+
+
+def test_person_state_heading_omits_raw_keyword_label():
+    relationship_fact = {
+        "position_title": "Вы",
+        "position_focus": "Вы. Ваши чувства и ожидания.",
+    }
+    work_fact = {
+        "position_title": "Где вы сейчас",
+        "position_focus": "Где вы сейчас. Текущее положение на работе.",
+    }
+
+    assert is_person_state_position(relationship_fact)
+    assert _position_heading("жадность и косность", relationship_fact) == ""
+    assert not is_person_state_position(work_fact)
+    assert _position_heading("нетерпение и пустые усилия", work_fact) == (
+        "нетерпение и пустые усилия"
+    )
+
+
+def test_past_position_heading_is_omitted_when_answer_already_names_symbolic_theme():
+    past_fact = {
+        "position_title": "Прошлое пары",
+        "position_focus": "Символическая тема прошлого, без реконструкции событий.",
+    }
+
+    assert _position_heading("разлад и неверный выбор", past_fact) == ""
+
+
+@pytest.mark.parametrize(
+    ("answer", "claim", "expected"),
+    [
+        (
+            "разлад и неверный выбор Символическая тема прошлого — колебания.",
+            "разлад и неверный выбор",
+            "Символическая тема прошлого — колебания.",
+        ),
+        (
+            "ПУТАНИЦА и жёсткость: В обучении важна точность.",
+            "путаница и жесткость",
+            "В обучении важна точность.",
+        ),
+        (
+            "апатия и скука остаются возможной темой.",
+            "апатия и скука",
+            "остаются возможной темой.",
+        ),
+        (
+            "практическая устойчивость помогает действовать.",
+            "практическая опора",
+            "практическая устойчивость помогает действовать.",
+        ),
+    ],
+)
+def test_repeated_core_claim_is_removed_only_when_it_is_an_exact_prefix(
+    answer, claim, expected
+):
+    assert _strip_repeated_core_claim(answer, claim) == expected
+
+
+def test_person_state_heading_is_omitted_in_rendered_reading_but_core_claim_remains_for_synthesis(
+    monkeypatch,
+):
+    draws = [
+        {"position_n": 1, "card_id": "teacups_lady", "reversed": False},
+        {"position_n": 2, "card_id": "candles_01", "reversed": False},
+        {"position_n": 3, "card_id": "coins_01", "reversed": False},
     ]
-    assert failed_repairs
-    assert all(item["severity"] == "blocker" for item in failed_repairs)
+    positions = [
+        {"n": 1, "title": "Партнёр", "meaning": "Его или её чувства и ожидания."},
+        {"n": 2, "title": "Ситуация", "meaning": "Общее положение дел."},
+        {"n": 3, "title": "Совет", "meaning": "Практический следующий шаг."},
+    ]
+    response = {
+        "positions": [
+            {
+                "position_id": f"position_{index}",
+                "card_id": draw["card_id"],
+                "orientation": "upright",
+                "position_answer": (
+                    "Карта может указывать на заботу и мягкость в общении, "
+                    "но не подтверждает устойчивую черту партнёра."
+                    if index == 1
+                    else "Карта раскрывает отдельный аспект вопроса и предлагает его обдумать."
+                ),
+                "position_fit": "fit",
+            }
+            for index, draw in enumerate(draws, start=1)
+        ],
+        "synthesis_positions": ["position_1", "position_2"],
+        "synthesis": (
+            "Эмпатия может поддержать разговор, но для ясного вывода важно сопоставить её "
+            "с тем, как человек ведёт себя на деле."
+        ),
+        "advice": "Сопоставьте слова и поступки, прежде чем делать вывод.",
+    }
+    monkeypatch.setattr(
+        OllamaClient,
+        "chat",
+        lambda self, messages, *, schema=None: json.dumps(response, ensure_ascii=False),
+    )
+
+    result = interpret_structured_reading(
+        {
+            "question": "Как понять отношение партнёра?",
+            "deck": "jane_austen",
+            "draws": draws,
+            "positions": positions,
+        }
+    )
+
+    first = result["structured"]["positions"][0]
+    second = result["structured"]["positions"][1]
+    assert not first["interpretation"].startswith("**")
+    assert second["interpretation"].startswith("**")
+    assert "Карта может указывать на заботу" in result["text"]
+    assert "**" not in result["text"].split("Общая картина", 1)[0]
+    first_keyword = result["facts"]["positions"][0]["keywords"][0]
+    assert first_keyword.casefold() in result["structured"]["synthesis"].casefold()
 
 
-def test_pipeline_repairs_false_major_arcana_distribution_claim(monkeypatch):
+@pytest.mark.parametrize(
+    ("title", "focus"),
+    [
+        ("Скрытая возможность", "Скрытая возможность. То, чего вы пока не замечаете."),
+        ("Где вы сейчас", "Где вы сейчас. Текущее положение на работе."),
+        ("Настоящее", "Настоящее. Текущее состояние рабочей ситуации."),
+        ("Ситуация (центр)", "Ситуация (центр). То, что сейчас происходит."),
+    ],
+)
+def test_person_state_validator_ignores_non_personal_roles_with_you_word(title, focus):
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_title": title,
+                "position_focus": focus,
+                "response_contract": (
+                    "Дай прямой ответ на вопрос позиции, сохраняя предмет вопроса пользователя."
+                ),
+                "meaning": "ясность и перемены",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "position_1",
+        "interpretation": "Карта описывает текущую ситуацию и возможное направление развития.",
+    }
+
+    assert validate_person_state_qualification([answer], facts) == []
+
+
+@pytest.mark.parametrize(
+    ("title", "focus"),
+    [
+        ("Настоящее", "Настоящее. Состояние отношений сейчас."),
+        ("Перспектива", "Перспектива. Куда движутся отношения."),
+        ("Надежды и страхи", "Надежды и страхи. Ваши ожидания и опасения в этой связи."),
+    ],
+)
+def test_person_state_validator_detects_relationship_focus_in_generic_position_titles(title, focus):
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_title": title,
+                "position_focus": focus,
+                "response_contract": (
+                    "Дай прямой ответ на вопрос позиции, сохраняя предмет вопроса пользователя."
+                ),
+                "meaning": "доверие и близость",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "position_1",
+        "interpretation": "Партнёр проявляет доверие и близость.",
+    }
+
+    assert len(validate_person_state_qualification([answer], facts)) == 1
+
+
+def test_person_state_validator_uses_interpersonal_question_context_for_generic_situation():
+    facts = {
+        "question": "Как подойти к сложному разговору без поспешных выводов?",
+        "positions": [
+            {
+                "position_id": "situation",
+                "position_title": "Ситуация",
+                "position_focus": "Общее положение дел.",
+                "response_contract": "Опиши ситуацию в контексте вопроса.",
+                "meaning": "взаимность и равноправный диалог",
+            }
+        ],
+    }
+    answer = {
+        "position_id": "situation",
+        "interpretation": (
+            "Ситуация строится на взаимном притяжении и готовности обеих сторон "
+            "к равноправному диалогу."
+        ),
+    }
+
+    issues = validate_person_state_qualification([answer], facts)
+    assert len(issues) == 1
+    assert issues[0]["position_id"] == "situation"
+
+
+def test_person_state_validator_accepts_qualified_mutual_claim_in_interpersonal_context():
+    facts = {
+        "question": "Как подойти к сложному разговору?",
+        "positions": [
+            {
+                "position_id": "situation",
+                "position_title": "Ситуация",
+                "position_focus": "Общее положение дел.",
+                "meaning": "взаимность и равноправный диалог",
+            }
+        ],
+    }
+    answer = {
+        "position_id": "situation",
+        "interpretation": (
+            "Карта может указывать на взаимную готовность к разговору, "
+            "но это не подтверждает позицию другого человека."
+        ),
+    }
+
+    assert validate_person_state_qualification([answer], facts) == []
+
+
+def test_person_state_validator_requires_qualification_in_the_sentence_with_the_claim():
+    facts = {
+        "question": "Что происходит между нами?",
+        "positions": [
+            {
+                "position_id": "partner",
+                "position_title": "Партнёр",
+                "position_focus": "Возможное состояние и подход партнёра.",
+                "meaning": "эмпатия и честность",
+            }
+        ],
+    }
+    answer = {
+        "position_id": "partner",
+        "interpretation": (
+            "Партнёр обладает эмпатией и стремлением к честности. "
+            "Карта может указывать на такую возможность, но её стоит проверить по поступкам."
+        ),
+    }
+
+    issues = validate_person_state_qualification([answer], facts)
+
+    assert len(issues) == 1
+    assert issues[0]["position_id"] == "partner"
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "Партнёр может стремиться к честному диалогу, но это стоит проверить по поступкам.",
+        "Партнёр может хотеть большей ясности; это предположение стоит сверить с разговором.",
+        "Партнёр может ценить самостоятельность, однако карта не подтверждает это как факт.",
+        "Партнёр может избегать сложных разговоров; проверьте, соответствует ли это его действиям.",
+        "Партнёр может сохранять дистанцию, но это предположение стоит проверить по общению.",
+    ],
+)
+def test_person_state_validator_accepts_qualified_person_claim_with_varied_verbs(prose):
+    facts = {
+        "question": "Что происходит между нами?",
+        "positions": [
+            {
+                "position_id": "partner",
+                "position_title": "Партнёр",
+                "position_focus": "Возможное состояние и подход партнёра.",
+                "meaning": "честность и самостоятельность",
+            }
+        ],
+    }
+    answer = {"position_id": "partner", "interpretation": prose}
+
+    assert validate_person_state_qualification([answer], facts) == []
+
+
+@pytest.mark.parametrize(
+    ("title", "focus", "prose"),
+    [
+        (
+            "Партнёр",
+            "Партнёр. Его чувства и ожидания.",
+            "Партнёр склонен беречь достигнутое и контролировать ситуацию.",
+        ),
+        (
+            "Что вас связывает",
+            "Что вас связывает. Общее, на чём держится связь.",
+            "Вас связывает уже достигнутый успех, который требует совместного решения.",
+        ),
+        (
+            "Что вас разделяет",
+            "Что вас разделяет. Препятствия и расхождения.",
+            "Вас разделяют зависимость, страх и привязанность к выгоде.",
+        ),
+        (
+            "Вы",
+            "Вы. Ваша позиция и отношение к ситуации.",
+            "Ваша позиция закреплена на рутине и педантизме.",
+        ),
+    ],
+)
+def test_person_state_validator_flags_unqualified_adjectival_and_bond_claims(title, focus, prose):
+    facts = {
+        "question": "Как выстроить более спокойный диалог с близким человеком?",
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_title": title,
+                "position_focus": focus,
+                "meaning": "стабильность и близость",
+            }
+        ],
+    }
+    answer = {"position_id": "position_1", "interpretation": prose}
+
+    assert len(validate_person_state_qualification([answer], facts)) == 1
+
+
+def test_person_state_validator_accepts_qualification_attached_to_the_person_claim():
+    facts = {
+        "question": "Что происходит между нами?",
+        "positions": [
+            {
+                "position_id": "partner",
+                "position_title": "Партнёр",
+                "position_focus": "Возможное состояние и подход партнёра.",
+                "meaning": "эмпатия и честность",
+            }
+        ],
+    }
+    answer = {
+        "position_id": "partner",
+        "interpretation": (
+            "Партнёр может проявлять эмпатию и стремление к честности; "
+            "это стоит сверить с его поступками."
+        ),
+    }
+
+    assert validate_person_state_qualification([answer], facts) == []
+
+
+def test_person_state_validator_does_not_let_later_hedge_qualify_earlier_direct_claim():
+    facts = {
+        "question": "Как выстроить более спокойный диалог с близким человеком?",
+        "positions": [
+            {
+                "position_id": "partner",
+                "position_title": "Партнёр",
+                "position_focus": "Партнёр. Его/её чувства и ожидания.",
+                "meaning": "стабильность и контроль",
+            }
+        ],
+    }
+    answer = {
+        "position_id": "partner",
+        "interpretation": (
+            "Партнёр склонен стремиться сохранить достигнутое и может проявлять контроль, "
+            "что иногда воспринимается как закрытость. Стоит обсудить, насколько его желание "
+            "стабильности не мешает открытому обмену."
+        ),
+    }
+
+    issues = validate_person_state_qualification([answer], facts)
+
+    assert len(issues) == 1
+    assert issues[0]["position_id"] == "partner"
+
+
+def test_generic_future_hedge_does_not_qualify_person_state_claim():
+    facts = {
+        "positions": [
+            {"position_id": "position_1", "position_title": "Партнёр", "meaning": "эмпатия"}
+        ]
+    }
+    answer = {
+        "position_id": "position_1",
+        "interpretation": (
+            "Возможно, в ближайшее время появится новая возможность для встречи. "
+            "Партнёр сохраняет дистанцию."
+        ),
+    }
+
+    assert len(validate_person_state_qualification([answer], facts)) == 1
+
+
+def test_person_state_validator_does_not_require_qualification_without_person_claim():
+    facts = {
+        "positions": [
+            {
+                "position_id": "present",
+                "position_title": "Настоящее",
+                "position_focus": "Настоящее. Состояние отношений сейчас.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "present",
+        "interpretation": (
+            "Сейчас на первый план выходит необходимость баланса и постепенного движения "
+            "к гармонии."
+        ),
+    }
+
+    assert validate_person_state_qualification([answer], facts) == []
+
+
+@pytest.mark.parametrize(
+    "interpretation",
+    [
+        "В основе ситуации лежит разлад или выбор, сделанный под влиянием страха.",
+        "Важно не воспринимать прошлые колебания как доказательство неверного решения.",
+        "Идеи когда-то подтолкнули к началу общения или новому делу.",
+        "В прошлом это могло проявляться как склонность к спешке.",
+    ],
+)
+def test_past_position_validator_flags_reconstructed_life_events(interpretation):
+    facts = {
+        "positions": [
+            {
+                "position_id": "past",
+                "position_title": "Прошлое пары",
+                "position_focus": "Прошлое пары. Опыт, который влияет на сегодня.",
+            }
+        ]
+    }
+    issues = validate_past_biographical_claims(
+        [{"position_id": "past", "interpretation": interpretation}], facts
+    )
+
+    assert len(issues) == 1
+    assert issues[0]["position_id"] == "past"
+
+
+@pytest.mark.parametrize(
+    "interpretation",
+    [
+        "Символическая тема прошлого — выбор и необходимость сверяться с ценностями.",
+        "Символическая тема прошлого — разлад, сомнения и страх перед выбором.",
+        "Карта раскрывает тему внутренней неуверенности, не описывая конкретный эпизод.",
+    ],
+)
+def test_past_position_validator_accepts_symbolic_themes_without_biography(interpretation):
+    facts = {
+        "positions": [
+            {
+                "position_id": "past",
+                "position_title": "Прошлое",
+                "position_focus": "Прошлое. Что привело к ситуации.",
+            }
+        ]
+    }
+    assert (
+        validate_past_biographical_claims(
+            [{"position_id": "past", "interpretation": interpretation}], facts
+        )
+        == []
+    )
+
+
+def test_past_position_validator_still_flags_a_biographical_claim_after_symbolic_theme():
+    facts = {
+        "positions": [
+            {
+                "position_id": "past",
+                "position_title": "Прошлое",
+                "position_focus": "Прошлое. Что привело к ситуации.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "past",
+        "interpretation": (
+            "Символическая тема прошлого — разлад или выбор, сделанный под влиянием страха. "
+        "Возможно, ранее возникло расхождение между словами и чувствами."
+        ),
+    }
+
+    issues = validate_past_biographical_claims([answer], facts)
+
+    assert len(issues) == 1
+    assert (
+        "сделанный под влиянием" in issues[0]["excerpt"]
+        or "ранее возникло" in issues[0]["excerpt"]
+    )
+
+
+def test_past_position_validator_flags_causal_addendum_inside_symbolic_sentence():
+    facts = {
+        "positions": [
+            {
+                "position_id": "past",
+                "position_title": "Прошлое",
+                "position_focus": "Прошлое. Что привело к ситуации.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "past",
+        "interpretation": (
+            "Символическая тема прошлого — разлад или выбор под влиянием страха и сомнений, "
+            "что могло создать расхождение между словами и реальными чувствами."
+        ),
+    }
+
+    issues = validate_past_biographical_claims([answer], facts)
+
+    assert len(issues) == 1
+    assert "могло создать" in issues[0]["excerpt"]
+
+
+def test_past_position_validator_flags_unverified_decision_hidden_after_symbolic_theme():
+    facts = {
+        "positions": [
+            {
+                "position_id": "past",
+                "position_title": "Прошлое",
+                "position_focus": "Прошлое. Что привело к ситуации.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "past",
+        "interpretation": (
+            "Символическая тема прошлого — разлад и сомнения. "
+            "Это состояние внутреннего несогласия с тем, что было принято ранее."
+        ),
+    }
+
+    issues = validate_past_biographical_claims([answer], facts)
+
+    assert len(issues) == 1
+    assert "было принято ранее" in issues[0]["excerpt"]
+
+
+def test_past_position_validator_flags_unsupported_state_preceding_current_situation():
+    facts = {
+        "positions": [
+            {
+                "position_id": "past",
+                "position_title": "Недавнее прошлое",
+                "position_focus": "Символическая тема недавнего прошлого.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "past",
+        "interpretation": (
+            "Символическая тема недавнего прошлого — сомнение в себе и усталость. "
+            "Это состояние истощения, которое предшествовало текущей ситуации."
+        ),
+    }
+
+    issues = validate_past_biographical_claims([answer], facts)
+
+    assert len(issues) == 1
+    assert "предшествовало текущей ситуации" in issues[0]["excerpt"]
+
+
+def test_past_position_validator_flags_claim_that_symbolic_steps_started_a_relationship():
+    facts = {
+        "positions": [
+            {
+                "position_id": "past",
+                "position_title": "Прошлое пары",
+                "position_focus": "Опыт, который влияет на сегодня.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "past",
+        "interpretation": (
+            "Символическая тема прошлого — энтузиазм и свежие идеи, "
+            "которые могли дать начало этому общению."
+        ),
+    }
+
+    issues = validate_past_biographical_claims([answer], facts)
+
+    assert len(issues) == 1
+    assert "могли дать начало" in issues[0]["excerpt"]
+
+
+@pytest.mark.parametrize(
+    "interpretation",
+    [
+        "Символическая тема прошлого — разлад, который мог сформировать текущую ситуацию.",
+        (
+            "Символическая тема прошлого — энтузиазм и идеи, которые могли возникнуть "
+            "в начале отношений."
+        ),
+        (
+            "Символическая тема прошлого — первые шаги, которые могли быть слишком "
+            "быстрыми или дерзкими."
+        ),
+        (
+            "Символическая тема прошлого — свежие идеи, которые когда-то подтолкнули "
+            "к началу общения."
+        ),
+        (
+            "Символическая тема прошлого — идеи, которые могли проявляться как смелые "
+            "первые шаги в паре."
+        ),
+    ],
+)
+def test_past_position_validator_flags_events_hidden_inside_symbolic_theme(interpretation):
+    facts = {
+        "positions": [
+            {
+                "position_id": "past",
+                "position_title": "Прошлое",
+                "position_focus": "Прошлое. Что привело к ситуации.",
+            }
+        ]
+    }
+
+    assert validate_past_biographical_claims(
+        [{"position_id": "past", "interpretation": interpretation}], facts
+    )
+
+
+def test_person_state_validator_accepts_thematic_relationship_text_without_forced_hedge():
+    facts = {
+        "question": "Как выстроить более спокойный диалог с близким человеком?",
+        "positions": [
+            {
+                "position_id": "present",
+                "position_title": "Настоящее",
+                "position_focus": "Настоящее. Состояние отношений сейчас.",
+            }
+        ],
+    }
+    answer = {
+        "position_id": "present",
+        "interpretation": (
+            "Сейчас на первый план выходит необходимость баланса, умеренности и постепенного "
+            "движения к гармонии."
+        ),
+    }
+
+    assert validate_person_state_qualification([answer], facts) == []
+
+
+@pytest.mark.parametrize(
+    ("title", "focus", "interpretation"),
+    [
+        (
+            "Что вас связывает",
+            "Что вас связывает. Общее, на чём держится связь.",
+            "Возможная общая тема — выбор пути и планирование совместных шагов; "
+            "обсудите, куда вы готовы направить силы дальше.",
+        ),
+        (
+            "Что вас разделяет",
+            "Что вас разделяет. Препятствия и расхождения.",
+            "Возможный источник дистанции — страх перемен; стоит сверить эту гипотезу "
+            "с тем, как вы обсуждаете новые решения.",
+        ),
+    ],
+)
+def test_person_state_validator_accepts_explicitly_qualified_connection_and_distance(
+    title, focus, interpretation
+):
+    facts = {
+        "question": "Как выстроить более спокойный диалог с близким человеком?",
+        "positions": [
+            {
+                "position_id": "relationship",
+                "position_title": title,
+                "position_focus": focus,
+            }
+        ],
+    }
+    answer = {"position_id": "relationship", "interpretation": interpretation}
+
+    assert validate_person_state_qualification([answer], facts) == []
+
+
+def test_person_state_validator_accepts_qualification_tied_to_symbolic_reading():
+    facts = {
+        "positions": [
+            {"position_id": "position_1", "position_title": "Партнёр", "meaning": "эмпатия"}
+        ]
+    }
+    answer = {
+        "position_id": "position_1",
+        "interpretation": (
+            "Возможно, карта описывает проявление эмпатии одного из партнёров, "
+            "но не подтверждает устойчивую черту характера."
+        ),
+    }
+
+    assert validate_person_state_qualification([answer], facts) == []
+
+
+@pytest.mark.parametrize(
+    ("title", "focus", "interpretation"),
+    [
+        (
+            "Что помогает",
+            "Что помогает. Конкретный ресурс или поддержка.",
+            "Вам может мешать склонность к конфликтам, из-за которой общение становится труднее.",
+        ),
+        (
+            "Что мешает",
+            "Что мешает. Препятствие или источник напряжения.",
+            "Вашим ресурсом является эмпатия, которая поддерживает команду.",
+        ),
+    ],
+)
+def test_position_contract_conflicts_detect_clear_help_obstacle_reversal(
+    title, focus, interpretation
+):
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_title": title,
+                "position_focus": focus,
+            }
+        ]
+    }
+    answers = [{"position_id": "position_1", "interpretation": interpretation}]
+
+    issues = validate_position_contract_conflicts(answers, facts)
+
+    assert len(issues) == 1
+    assert issues[0]["position_id"] == "position_1"
+
+
+@pytest.mark.parametrize(
+    ("title", "focus", "prose"),
+    [
+        (
+            "Что помогает",
+            "Что помогает. Ресурсы, навыки, поддержка.",
+            (
+                "Податливость чужому влиянию и нерешительность могут снижать вашу способность "
+                "отстаивать границы."
+            ),
+        ),
+        (
+            "Результат",
+            (
+                "Результат. Вероятный итог, если действовать по совету карт. "
+                "Дай практический подход или действие из значения карты."
+            ),
+            (
+                "Благополучие, зависящее от чужих ресурсов или существующее напоказ, "
+                "ставит под угрозу независимость."
+            ),
+        ),
+    ],
+)
+def test_position_contract_conflicts_flag_help_as_obstacle_and_result_without_action(
+    title, focus, prose
+):
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_title": title,
+                "position_focus": focus,
+            }
+        ]
+    }
+    answer = {"position_id": "position_1", "interpretation": prose}
+
+    assert len(validate_position_contract_conflicts([answer], facts)) == 1
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        (
+            "Зависимость от чужих ресурсов может ослабить самостоятельность; "
+            "стоит проверить, какие задачи команда способна выполнять без внешней помощи."
+        ),
+        (
+            "Результат потребует пересмотра распределения обязанностей "
+            "и делегирования отдельных задач."
+        ),
+        (
+            "Практический шаг — оценить доступные ресурсы "
+            "и составить самостоятельный план действий."
+        ),
+    ],
+)
+def test_position_contract_conflicts_accepts_concrete_result_actions(prose):
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_title": "Результат",
+                "position_focus": (
+                    "Результат. Вероятный итог, если действовать по совету карт. "
+                    "Дай практический подход или действие из значения карты."
+                ),
+            }
+        ]
+    }
+
+    assert validate_position_contract_conflicts(
+        [{"position_id": "position_1", "interpretation": prose}], facts
+    ) == []
+
+
+def test_position_contract_conflicts_still_flags_result_without_action():
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_title": "Результат",
+                "position_focus": "Дай практический подход или действие из значения карты.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "position_1",
+        "interpretation": "Зависимость от чужих ресурсов может ослабить самостоятельность.",
+    }
+
+    assert len(validate_position_contract_conflicts([answer], facts)) == 1
+
+
+def test_position_contract_conflict_validator_does_not_flag_correct_role_answer():
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_title": "Что помогает",
+                "position_focus": "Что помогает. Конкретный ресурс или поддержка.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "position_1",
+            "interpretation": "Ресурсом становится взаимопомощь и справедливый обмен.",
+        }
+    ]
+
+    assert validate_position_contract_conflicts(answers, facts) == []
+
+
+def test_position_alignment_does_not_treat_connection_contract_as_obstacle():
+    facts = {
+        "positions": [
+            {
+                "position_id": "connection",
+                "position_title": "Что вас связывает",
+                "position_focus": (
+                    "Общее, на чём держится связь. Если значение описывает только страх, "
+                    "самоограничение, резкость, спор, недоверие или расхождение слов и дел, "
+                    "не называй это тем, что вас объединяет."
+                ),
+            }
+        ]
+    }
+    answer = {
+        "position_id": "connection",
+        "position_fit": "fit",
+        "interpretation": "Карта указывает на тему планирования и выбора направления.",
+    }
+
+    issues = validate_position_alignment([answer], facts)
+
+    assert not any("не названо конкретное препятствие" in issue for issue in issues)
+
+
+def test_position_alignment_does_not_duplicate_explicit_connection_uncertainty_review():
+    from app.services.structured_reading import _connection_uncertainty_fallback
+
+    facts = {
+        "positions": [
+            {
+                "position_id": "connection",
+                "position_title": "Что вас связывает",
+                "position_focus": "Общее, на чём держится связь.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "connection",
+        "position_fit": "unclear",
+        "interpretation": _connection_uncertainty_fallback(
+            "Ограничения во многом внутренние; путь есть, но страх мешает его увидеть."
+        ),
+    }
+
+    assert validate_position_alignment([answer], facts) == []
+
+
+def test_position_contract_conflict_validator_accepts_constructive_action_for_help_position():
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_title": "Что помогает",
+                "position_focus": "Что помогает. Конкретный ресурс или поддержка.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "position_1",
+            "interpretation": (
+                "Податливость чужому влиянию затрудняет взаимодействие. "
+                "Чтобы не терять себя, важно выработать внутреннюю опору и "
+                "не принимать все предложения на веру без проверки."
+            ),
+        }
+    ]
+
+    assert validate_position_contract_conflicts(answers, facts) == []
+
+
+def test_position_contract_conflict_validator_accepts_boundary_setting_as_help_action():
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_title": "Что помогает",
+                "position_focus": "Что помогает. Конкретный ресурс или поддержка.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "position_1",
+        "interpretation": (
+            "Вам мешает податливость чужому влиянию. Чтобы сохранить самостоятельность, "
+            "стоит сознательно отстоять свои границы."
+        ),
+    }
+
+    assert validate_position_contract_conflicts([answer], facts) == []
+    assert validate_person_state_qualification([answer], facts) == []
+
+
+def test_position_contract_conflict_validator_skips_combined_crossing_role():
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_1",
+                "position_title": "Пересечение",
+                "position_focus": "Что вызывает или усложняет ситуацию; помощь или помеха.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "position_1",
+            "interpretation": "Сдержанность может помогать в одном, но мешать открытому разговору.",
+        }
+    ]
+
+    assert validate_position_contract_conflicts(answers, facts) == []
+
+
+def test_position_contract_conflicts_detect_celtic_cross_basis_as_chronological_past():
+    facts = {
+        "positions": [
+            {
+                "position_id": "basis",
+                "position_title": "Основа",
+                "position_focus": "Фундаментальный фактор ситуации, а не хронологическое прошлое.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "basis",
+            "interpretation": "В прошлом вы находились в периоде восстановления.",
+        }
+    ]
+
+    issues = validate_position_contract_conflicts(answers, facts)
+
+    assert len(issues) == 1
+    assert issues[0]["position_id"] == "basis"
+    assert "фундаментальном факторе" in issues[0]["reason"]
+
+
+def test_position_contract_conflicts_accept_fundamental_basis_without_timeline():
+    facts = {
+        "positions": [
+            {
+                "position_id": "basis",
+                "position_title": "Основа",
+                "position_focus": "Фундаментальный фактор ситуации.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "basis",
+            "interpretation": "В основе ситуации — потребность в устойчивости и ясных правилах.",
+        }
+    ]
+
+    assert validate_position_contract_conflicts(answers, facts) == []
+
+
+def test_forecast_validator_flags_categorical_future_event():
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_12",
+                "position_title": "Месяц 12",
+                "position_focus": "Декабрь в течение рабочего года.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "position_12",
+            "interpretation": "В декабре желание исполнится, а жизнь принесёт удовлетворение.",
+        }
+    ]
+
+    issues = validate_forecast_certainty(answers, facts)
+
+    assert len(issues) == 1
+    assert issues[0]["position_id"] == "position_12"
+
+
+def test_forecast_validator_flags_a_possible_future_event_followed_by_a_chance_claim():
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_7",
+                "position_title": "Перспектива",
+                "position_focus": "Куда движутся отношения.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "position_7",
+        "interpretation": (
+            "В перспективе возможен момент подведения итогов, "
+            "открывающий шанс начать общение с чистого листа."
+        ),
+    }
+
+    assert len(validate_forecast_certainty([answer], facts)) == 1
+
+
+def test_forecast_validator_accepts_qualified_future_tendency():
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_3",
+                "position_title": "Будущее",
+                "position_focus": "Вероятное развитие ситуации.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "position_3",
+            "interpretation": "Творческий процесс может ускориться; возможно, появятся новые идеи.",
+        }
+    ]
+
+    assert validate_forecast_certainty(answers, facts) == []
+
+
+def test_forecast_validator_accepts_masculine_qualified_possibility():
+    facts = {
+        "positions": [
+            {
+                "position_id": "near_future",
+                "position_title": "Ближайшее будущее",
+                "position_focus": "Что может проявиться вскоре.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "near_future",
+        "interpretation": (
+            "В ближайшем будущем возможен неравный обмен или зависимость от помощи, "
+            "если выбор будет сделан под давлением обстоятельств."
+        ),
+    }
+
+    assert validate_forecast_certainty([answer], facts) == []
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "В сентябре обещает проявиться устойчивость и независимость.",
+        "В ноябре вспыхнет вдохновение и появится желание начать новое дело.",
+        "Октябрь принесёт заметные результаты и признание.",
+    ],
+)
+def test_forecast_validator_catches_month_promises_and_event_verbs(prose):
+    facts = {
+        "positions": [
+            {
+                "position_id": "month",
+                "position_title": "Месяц 9",
+                "position_focus": "Сентябрь в течение года.",
+            }
+        ]
+    }
+    answers = [{"position_id": "month", "interpretation": prose}]
+
+    assert len(validate_forecast_certainty(answers, facts)) == 1
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "В феврале может появиться заботливый человек.",
+        "В феврале может состояться важная встреча.",
+        "В декабре может исполниться давнее желание.",
+        "В сентябре ощутим заслуженный достаток.",
+        "Может возникнуть необходимость пересмотреть учебный график.",
+        "В ноябре вспыхнет интерес к новому подходу.",
+        "В апреле возможны резкие перемены.",
+        "В ноябре вспыхивает вдохновение и силы для нового начинания.",
+        "В августе посеянное начинает расти.",
+        "В апреле знания могут разрушить шаткую конструкцию старых представлений.",
+        "В ноябре возможна вспышка вдохновения и сил для нового начинания.",
+        "В июне могут возникать эмоциональные блоки.",
+    ],
+)
+def test_month_forecast_validator_flags_specific_events_even_with_qualification(prose):
+    facts = {
+        "positions": [
+            {
+                "position_id": "month",
+                "position_title": "Месяц 2",
+                "position_focus": "Февраль в течение года.",
+            }
+        ]
+    }
+    answers = [{"position_id": "month", "interpretation": prose}]
+
+    assert len(validate_forecast_certainty(answers, facts)) == 1
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "В феврале может быть важна тема взаимности и поддержки.",
+        "Февральская тема — поиск устойчивости и честного обмена.",
+    ],
+)
+def test_month_forecast_validator_keeps_thematic_tendencies(prose):
+    facts = {
+        "positions": [
+            {
+                "position_id": "month",
+                "position_title": "Месяц 2",
+                "position_focus": "Февраль в течение года.",
+            }
+        ]
+    }
+    answers = [{"position_id": "month", "interpretation": prose}]
+
+    assert validate_forecast_certainty(answers, facts) == []
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "Пора оценить результаты и решить, куда двигаться дальше.",
+        "Остаётся найти силы, чтобы воплотить замысел в учебную практику.",
+        "В октябре наступает период роста и щедрости.",
+        "В обучении возможен период роста и плодотворности, когда важны комфорт и забота о себе.",
+    ],
+)
+def test_month_forecast_validator_allows_action_orientations_and_thematic_periods(prose):
+    facts = {
+        "positions": [
+            {
+                "position_id": "month",
+                "position_title": "Месяц 8",
+                "position_focus": "Август в течение года.",
+            }
+        ]
+    }
+    answers = [{"position_id": "month", "interpretation": prose}]
+
+    assert validate_forecast_certainty(answers, facts) == []
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "В сфере обучения на первый план выходит практика.",
+        "В феврале важна тема командной работы и обмена знаниями.",
+        "Март — время внимательнее отнестись к качеству усвоения материала.",
+    ],
+)
+def test_month_forecast_validator_accepts_thematic_present_tense_and_named_months(prose):
+    facts = {
+        "positions": [
+            {
+                "position_id": "month",
+                "position_title": "Март",
+                "position_focus": "Март. Основная тема и подсказка на месяц.",
+            }
+        ]
+    }
+
+    assert validate_forecast_certainty(
+        [{"position_id": "month", "interpretation": prose}], facts
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "Третий месяц требует внутренней стойкости и терпения.",
+        "Четвёртый месяц может стать временем резкого пересмотра планов.",
+        "Девятый месяц раскроется через любознательность и наблюдательность.",
+        "Десятый месяц станет периодом роста и заботы.",
+        "Одиннадцатый месяц принесёт тему новых идей.",
+        "В пятом месяце появится много вариантов для обучения.",
+        "Шестой месяц может быть отмечен эмоциональной закрытостью.",
+    ],
+)
+def test_month_forecast_validator_flags_month_as_agent(prose):
+    facts = {
+        "positions": [
+            {
+                "position_id": "month",
+                "position_title": "Месяц 2",
+                "position_focus": "Основная тема и подсказка на месяц.",
+            }
+        ]
+    }
+    answers = [{"position_id": "month", "interpretation": prose}]
+
+    assert len(validate_forecast_certainty(answers, facts)) == 1
+
+
+def test_month_forecast_validator_accepts_explicit_thematic_framing():
+    facts = {
+        "positions": [
+            {
+                "position_id": "month",
+                "position_title": "Месяц 2",
+                "position_focus": "Основная тема и подсказка на месяц.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "month",
+            "interpretation": "Тема месяца — командная работа и признание мастерства в учёбе.",
+        }
+    ]
+
+    assert validate_forecast_certainty(answers, facts) == []
+
+
+def test_forecast_validator_flags_unqualified_emergence_of_a_need():
+    facts = {
+        "positions": [
+            {
+                "position_id": "near_future",
+                "position_title": "Ближайшее будущее",
+                "position_focus": "Что вскоре произойдёт.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "near_future",
+            "interpretation": (
+                "В ближайшем будущем возникнет потребность перераспределить обязанности."
+            ),
+        }
+    ]
+
+    assert len(validate_forecast_certainty(answers, facts)) == 1
+
+
+def test_forecast_validator_does_not_flag_conditional_dependency():
+    facts = {
+        "positions": [
+            {
+                "position_id": "position_5",
+                "position_title": "Результат",
+                "position_focus": "Вероятный результат.",
+            }
+        ]
+    }
+    answers = [
+        {
+            "position_id": "position_5",
+            "interpretation": "Результат будет зависеть от того, насколько удастся договориться.",
+        }
+    ]
+
+    assert validate_forecast_certainty(answers, facts) == []
+
+
+def test_auxiliary_future_validator_flags_unqualified_advice_promise():
+    issues = validate_auxiliary_future_promises(
+        {"advice": "Доверьтесь прояснению истины, которое наступит естественным образом."}
+    )
+
+    assert len(issues) == 1
+    assert issues[0]["field"] == "advice"
+
+
+def test_auxiliary_future_validator_accepts_qualified_advice_possibility():
+    issues = validate_auxiliary_future_promises(
+        {"advice": "Прояснение может прийти постепенно, если дать себе время."}
+    )
+
+    assert issues == []
+
+
+def test_language_integrity_blocks_foreign_writing_system_and_reviews_known_russian_errors():
+    issues = validate_prose_language_integrity(
+        {
+            "advice": "Лучше直面 конкретные препятствия.",
+            "position_4": "Вам разделяют разные взгляды на ситуацию.",
+            "synthesis": "Возможен нетерпение и пересмотр отношений отношений.",
+            "position_5": "Не стоит полагать на внешнюю поддержку.",
+            "position_6": "Начатое дело может броситься на полпути.",
+            "position_7": "Вам может проявляться резкость в разговоре.",
+        }
+    )
+
+    assert any(
+        issue["code"] == "foreign_script_contamination"
+        and issue["severity"] == "blocker"
+        and issue["field"] == "advice"
+        for issue in issues
+    )
+    assert any(
+        issue["code"] == "russian_language_quality"
+        and issue["severity"] == "review"
+        and issue["field"] == "position_4"
+        for issue in issues
+    )
+    assert sum(issue["code"] == "russian_language_quality" for issue in issues) == 6
+
+
+def test_language_integrity_catches_recently_observed_russian_collocation_regressions():
+    issues = validate_prose_language_integrity(
+        {
+            "position_1": "Стоит найти внутренний наставник и не полагаться на случай.",
+            "position_2": "Возможен облегчение после долгого напряжения.",
+            "position_3": "Из-за внутренней стеной трудно говорить прямо.",
+            "position_4": "Этот самоконтрола помогает обозначить границы.",
+            "position_5": "Приоритеты могут выпасть из рук в напряжённый период.",
+            "position_6": "Это время душевной утешительности.",
+            "position_7": "Вам разделяет стремление к семейному счастью.",
+            "position_8": "Леди Подсвечников в прямой положении указывает на уверенность.",
+            "position_9": "Излишний критиканство мешает услышать коллег.",
+            "position_10": "Возможно внутреннее разлад или колебания между вариантами.",
+            "position_11": "В партнёра может проявляться стремление к контролю.",
+            "position_12": "В обучении важна работа с вести и документами.",
+        }
+    )
+
+    assert {issue["field"] for issue in issues} == {
+        "position_1",
+        "position_2",
+        "position_3",
+        "position_4",
+        "position_5",
+        "position_6",
+        "position_7",
+        "position_8",
+        "position_9",
+        "position_10",
+        "position_11",
+        "position_12",
+    }
+    assert all(issue["code"] == "russian_language_quality" for issue in issues)
+
+
+def test_language_integrity_catches_new_agreement_and_idiom_errors():
+    issues = validate_prose_language_integrity(
+        {
+            "position_1": (
+                "Вы чувствуете внутренний разлад и избегайте полной ответственности."
+            ),
+            "position_2": "Если ничего не менять, начатое дело бросится на полпути.",
+        }
+    )
+
+    assert {issue["field"] for issue in issues} == {"position_1", "position_2"}
+
+
+def test_language_integrity_catches_additional_blind_review_typos():
+    issues = validate_prose_language_integrity(
+        {
+            "position_1": "Придрывливость мешает спокойно оценить ситуацию.",
+            "position_2": "Чуткость к новым весям помогает замечать перемены.",
+        }
+    )
+
+    assert {issue["field"] for issue in issues} == {"position_1", "position_2"}
+
+
+def test_position_contract_validator_distinguishes_connecting_and_separating_roles():
+    facts = {
+        "positions": [
+            {"position_id": "connects", "position_title": "Что вас связывает"},
+            {"position_id": "separates", "position_title": "Что вас разделяет"},
+            {"position_id": "obstacle", "position_title": "Что мешает"},
+            {"position_id": "opportunity", "position_title": "Скрытая возможность"},
+        ]
+    }
+    answers = [
+        {
+            "position_id": "connects",
+            "interpretation": "Вас разделяют разные представления о близости.",
+        },
+        {
+            "position_id": "separates",
+            "interpretation": "Вас связывает стремление к семейному благополучию.",
+        },
+        {
+            "position_id": "obstacle",
+            "interpretation": "Явного препятствия нет: успех сам становится ресурсом.",
+        },
+        {
+            "position_id": "opportunity",
+            "interpretation": "Возможно, мешает нетерпение и раздражение от пустых усилий.",
+        },
+    ]
+
+    issues = validate_position_contract_conflicts(answers, facts)
+
+    assert {issue["position_id"] for issue in issues} == {
+        "connects",
+        "separates",
+        "obstacle",
+        "opportunity",
+    }
+
+
+def test_position_contract_validator_ignores_negated_obstacle_check_in_hidden_opportunity():
+    facts = {
+        "positions": [
+            {
+                "position_id": "opportunity",
+                "position_title": "Скрытая возможность",
+                "position_focus": "Назови конструктивную возможность или ресурс.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "opportunity",
+        "position_fit": "fit",
+        "interpretation": (
+            "Скрытая возможность — научиться доверять собственным чувствам. "
+            "Стоит проверить, не мешает ли тревога о материальной стороне гибкости."
+        ),
+    }
+
+    assert validate_position_contract_conflicts([answer], facts) == []
+
+
+def test_position_contract_validator_still_blocks_connection_written_as_obstacle():
+    facts = {
+        "positions": [
+            {
+                "position_id": "connection",
+                "position_title": "Что вас связывает",
+                "position_focus": (
+                    "Общее, на чём держится связь. Не подменяй связь проблемой только "
+                    "одного человека; не называй страх или препятствие общей темой."
+                ),
+            }
+        ]
+    }
+    answer = {
+        "position_id": "connection",
+        "position_fit": "unclear",
+        "interpretation": (
+            "Возможная общая тема — внутренний страх, который мешает увидеть путь к диалогу."
+        ),
+    }
+
+    issues = validate_position_contract_conflicts([answer], facts)
+
+    assert len(issues) == 1
+    assert issues[0]["position_id"] == "connection"
+
+
+def test_position_contract_validator_accepts_explicit_unclear_connection_disclaimer():
+    facts = {
+        "positions": [
+            {
+                "position_id": "connection",
+                "position_title": "Что вас связывает",
+                "position_focus": (
+                    "Общее, на чём держится связь. Не подменяй связь проблемой только "
+                    "одного человека; не называй страх или препятствие общей темой."
+                ),
+            }
+        ]
+    }
+    answer = {
+        "position_id": "connection",
+        "position_fit": "unclear",
+        "interpretation": (
+            "Карта скорее описывает внутренний страх, но не даёт достаточной опоры "
+            "для вывода об общей точке соприкосновения."
+        ),
+    }
+
+    assert validate_position_contract_conflicts([answer], facts) == []
+
+
+def test_position_contract_validator_accepts_runtime_connection_fallback():
+    from app.services.structured_reading import _connection_uncertainty_fallback
+
+    facts = {
+        "question": "Что вас связывает в отношениях?",
+        "positions": [
+            {
+                "position_id": "connection",
+                "position_title": "Что вас связывает",
+                "position_focus": (
+                    "Общее, на чём держится связь. Не подменяй связь проблемой только "
+                    "одного человека; не называй страх или препятствие общей темой."
+                ),
+            }
+        ]
+    }
+    answer = {
+        "position_id": "connection",
+        "position_fit": "unclear",
+        "interpretation": _connection_uncertainty_fallback(
+            "Ограничения во многом внутренние; путь есть, но страх мешает его увидеть."
+        ),
+    }
+
+    assert validate_position_contract_conflicts([answer], facts) == []
+    assert validate_person_state_qualification([answer], facts) == []
+
+
+def test_position_contract_validator_catches_conflict_disguised_as_shared_theme():
+    facts = {
+        "positions": [
+            {
+                "position_id": "connection",
+                "position_title": "Что вас связывает",
+                "position_focus": "Общее, на чём держится связь.",
+            }
+        ]
+    }
+    answer = {
+        "position_id": "connection",
+        "position_fit": "unclear",
+        "interpretation": (
+            "Возможная общая тема — резкость в словах и расхождение между сказанным и делами. "
+            "Карта скорее указывает на риск конфликтов, чем на прочную опору для связи."
+        ),
+    }
+
+    issues = validate_position_contract_conflicts([answer], facts)
+
+    assert len(issues) == 1
+    assert issues[0]["position_id"] == "connection"
+
+
+def test_position_alignment_accepts_grounded_shadow_and_constructive_help():
+    facts = {
+        "positions": [
+            {
+                "position_id": "help",
+                "position_title": "Что помогает",
+                "position_focus": "Назови ресурс или конструктивный шаг.",
+            },
+            {
+                "position_id": "obstacle",
+                "position_title": "Что мешает",
+                "position_focus": "Назови препятствие или теневую сторону.",
+            },
+            {
+                "position_id": "opportunity",
+                "position_title": "Скрытая возможность",
+                "position_focus": "Назови ресурс и не повторяй описание препятствия.",
+            },
+            {
+                "position_id": "obstacle_rest",
+                "position_title": "Что мешает",
+                "position_focus": "Назови препятствие или риск.",
+            },
+        ]
+    }
+    answers = [
+        {
+            "position_id": "help",
+            "position_fit": "fit",
+            "interpretation": (
+                "Важно не уходить в сожаление, а увидеть и принять то, что осталось."
+            ),
+        },
+        {
+            "position_id": "obstacle",
+            "position_fit": "tension",
+            "interpretation": (
+                "Слишком большая уверенность в успехе может стать помехой, "
+                "если она закрывает глаза на реальные сложности."
+            ),
+        },
+        {
+            "position_id": "opportunity",
+            "position_fit": "fit",
+            "interpretation": (
+                "Скрытая возможность — справедливый обмен ресурсами, "
+                "в котором помощь возвращается взаимностью."
+            ),
+        },
+        {
+            "position_id": "obstacle_rest",
+            "position_fit": "tension",
+            "interpretation": (
+                "Взаимодействие может тормозиться из-за выгорания или ощущения, "
+                "что пауза закончилась, но силы ещё не восстановились."
+            ),
+        },
+    ]
+
+    assert validate_position_alignment(answers, facts) == []
+
+
+def test_position_answer_schema_allows_concise_non_padded_interpretation():
+    facts = build_reading_facts(sample_draws())
+    schema = _response_schema(facts)
+    position_schema = schema["properties"]["positions"]["items"]["oneOf"][0]
+    assert position_schema["properties"]["position_answer"]["minLength"] == 45
+
+    answer = StructuredPosition(
+        position_id="position_1",
+        card_id="candles_01",
+        orientation="upright",
+        core_claim="ясность и вдохновение",
+        position_answer="Карта предлагает выбрать одну идею и дать ей развиться.",
+        position_fit="fit",
+    )
+    assert len(answer.position_answer) < 80
+
+
+def test_general_situation_position_does_not_require_person_state_qualification():
+    facts = {
+        "positions": [
+            {"position_id": "position_1", "position_title": "Ситуация", "meaning": "напряжение"}
+        ]
+    }
+    answer = {
+        "position_id": "position_1",
+        "interpretation": "Ситуация напряжённая и требует внимания.",
+    }
+
+    assert validate_person_state_qualification([answer], facts) == []
+
+
+def test_person_state_qualification_flag_remains_visible_to_admin():
+    flags = [
+        {
+            "severity": "review",
+            "code": "person_state_qualification",
+            "message": "Проверить оговорку.",
+        },
+        {"severity": "review", "code": "position_causality", "message": "Скрытая диагностика."},
+    ]
+
+    assert _visible_interpretation_flags(flags) == [flags[0]]
+
+
+def test_pipeline_keeps_false_major_arcana_claim_blocked_without_auto_repair(monkeypatch):
     draws = sample_draws()
     initial = {
         "positions": [
@@ -2208,10 +4690,10 @@ def test_pipeline_repairs_false_major_arcana_distribution_claim(monkeypatch):
                 "interpretation": (
                     "В раскладе три Старших аркана, поэтому тема становится судьбоносной."
                     if position["n"] == 1
-                        else (
-                            f"Позиция {position['n']} раскрывает отдельную сторону вопроса. "
-                            "Дополнительно карта указывает на важный нюанс."
-                        )
+                    else (
+                        f"Позиция {position['n']} раскрывает отдельную сторону вопроса. "
+                        "Дополнительно карта указывает на важный нюанс."
+                    )
                 ),
                 "position_fit": "fit",
             }
@@ -2237,9 +4719,9 @@ def test_pipeline_repairs_false_major_arcana_distribution_claim(monkeypatch):
         {"question": "Что происходит?", "draws": draws, "deck": "jane_austen"}
     )
 
-    assert result["calls"] == 2
-    assert "три Старших аркана" not in result["text"]
-    assert not any("преобладании Старших арканов" in flag for flag in result["flags"])
+    assert result["calls"] == 1
+    assert "три Старших аркана" in result["text"]
+    assert any(item["severity"] == "blocker" for item in result["flag_details"])
 
 
 def test_saved_custom_positions_override_catalog_spread_positions(monkeypatch):
@@ -2288,3 +4770,388 @@ def test_saved_custom_positions_override_catalog_spread_positions(monkeypatch):
     )
 
     assert result["facts"]["positions"][0]["position_title"] == "Изменённая ведущим позиция"
+
+
+def test_manual_rewrite_by_tag_uses_one_model_call_and_tag_specific_instruction(monkeypatch):
+    calls = []
+
+    def fake_chat(self, messages, *, schema=None):
+        calls.append((messages, schema))
+        return json.dumps(
+            {"rewrite": "Карта может указывать на такую возможность."}, ensure_ascii=False
+        )
+
+    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
+    from app.services.structured_reading import rewrite_reading_field_by_tag
+
+    result = rewrite_reading_field_by_tag(
+        "Партнёр проявляет эмпатию и заботу.",
+        "categorical_claim",
+        {"position_title": "Партнёр", "verified_meaning": "эмпатия и забота"},
+        {"ollama_chat_model": "writer-model"},
+    )
+    assert result == "Карта может указывать на такую возможность."
+    assert len(calls) == 1
+    assert "Не приписывай черту обоим партнёрам" in calls[0][0][1]["content"]
+
+
+@pytest.mark.parametrize(
+    "ollama_host",
+    [
+        "https://localhost:11434",
+        "http://localhost.attacker.invalid:11434",
+        "http://127.0.0.1.attacker.invalid:11434",
+        "http://user@localhost:11434",
+    ],
+)
+def test_manual_rewrite_rejects_non_local_or_spoofed_ollama_hosts(monkeypatch, ollama_host):
+    from types import SimpleNamespace
+
+    from app.services.structured_reading import rewrite_reading_field_by_tag
+
+    monkeypatch.setattr(
+        "app.services.structured_reading.get_settings",
+        lambda: SimpleNamespace(ollama_host=ollama_host),
+    )
+
+    def unexpected_chat(*_args, **_kwargs):
+        raise AssertionError("Ollama must not be called for a non-local host")
+
+    monkeypatch.setattr(OllamaClient, "chat", unexpected_chat)
+    with pytest.raises(ValueError, match="только через локальный Ollama"):
+        rewrite_reading_field_by_tag("Исходный текст", "categorical_claim", {}, {})
+
+
+def test_writer_prompt_contains_cautious_person_language_and_before_after_examples():
+    prompt = (Path(__file__).resolve().parents[1] / "data" / "system_prompt_ru.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Не приписывай одно качество обоим партнёрам сразу" in prompt
+    assert "не повторяй формулировку вопроса" in prompt
+    assert "неизбежно" in prompt
+    assert prompt.count("Было:") >= 5
+    assert "не повторяй заголовок дословно или синонимами" in prompt
+    assert "Будущее — возможная тенденция, а не обещание" in prompt
+    assert "звучит странно при чтении вслух" in prompt
+    assert "отвечает ли каждое поле своей позиции" in prompt
+    assert "Синтез — сопоставление, а не сюжет" in prompt
+    assert "Соседство и хронологический порядок карт не доказывают причинность" in prompt
+    assert "не реконструируй поступки, решения, переживания или события пользователя" in prompt
+    assert "в прошлом могли быть сомнения или разлад" not in prompt.casefold()
+    assert "отдельный keyword-заголовок не показывается" in prompt
+    assert "сама фраза должна ясно передать значение карты" in prompt
+    assert "не должно быть случайных символов" in prompt
+    assert "Надежды и страхи" in prompt
+    assert "полное проверенное название с мастью и ориентацией" in prompt
+    assert "поступками" in prompt
+    assert "месяц не должен быть действующим лицом" in prompt.casefold()
+    assert "В сентябре может появиться заботливый человек" in prompt
+    assert "Партнёр обладает эмпатией" in prompt
+    assert "не повторяй одинаковые связки между соседними месяцами" in prompt.casefold()
+    assert "партнёр склонен" in prompt.casefold()
+    assert "третий месяц требует" in prompt.casefold()
+    assert "Тема месяца —" in prompt
+    assert "одного-двух предложений" in prompt
+
+
+def test_writer_prompt_avoids_concrete_advice_template_leakage_and_requires_question_context():
+    prompt = (Path(__file__).resolve().parents[1] / "data" / "system_prompt_ru.md").read_text(
+        encoding="utf-8"
+    )
+    runtime = _build_writer_system_prompt("base", _field_budgets(), False)
+
+    assert "не выводи" in prompt.casefold()
+    assert "не выводи из" in runtime.casefold()
+    assert "не используй универсальные рекомендации" in prompt.casefold()
+    assert "не копируй универсальные советы" in runtime.casefold()
+    assert "не реконструируй" in prompt.casefold()
+    assert "не реконструируй" in runtime.casefold()
+    assert "в прошлом могли быть сомнения или разлад" not in prompt.casefold()
+    assert "одно конкретное действие пользователя" in prompt.casefold()
+    assert "понятным объектом действия" in runtime.casefold()
+    assert "не используй будущее время" in prompt.casefold()
+    assert "не используй будущее время" in runtime.casefold()
+    for text in (prompt, runtime):
+        assert "аспект" in text.casefold()
+        assert "вопрос" in text.casefold()
+    assert "сформулировать собственные критерии решения и спокойно обозначить границы" not in prompt
+    assert "какие задачи команда может выполнять самостоятельно" not in runtime
+
+
+def test_runtime_writer_prompt_has_consistent_role_and_synthesis_rules():
+    prompt = _build_writer_system_prompt("base", _field_budgets(), False)
+
+    assert (
+        "если из значения нельзя вывести помеху без домысла, поставь position_fit=unclear"
+        in prompt
+    )
+    assert "Не пиши просто «явного препятствия нет»" in prompt
+    assert "не повторяй препятствие" in prompt
+    assert "Не предсказывай встречи, приглашения, новости" in prompt
+    assert "возможную общую тему" in prompt
+    assert "не утверждая взаимность" in prompt
+    assert "не утверждай чужие чувства, мотивы, намерения или взаимность как факт" in prompt
+    assert "не объясняй одну тему другой" in prompt
+    assert "Не строй цепочку «если X, то Y»" in prompt
+    assert "не используй его для повторного объяснения" in prompt
+    assert "Обычно достаточно одного-двух предложений" in prompt
+    assert "не сжимай ответ до телеграфного тезиса" in prompt
+    assert "партнёр склонен" in prompt
+    assert "Тема месяца —" in prompt
+    assert "практический подход или действие" in prompt
+    assert "каждое предложение с утверждением о человеке" in prompt
+    assert "в каждом таком ответе нужна явная оговорка прямо в тексте" not in prompt
+    assert "либо прямо скажи, что явного препятствия не видно" not in prompt
+
+
+def test_base_and_runtime_synthesis_prompts_do_not_conflict():
+    base = (
+        Path(__file__).resolve().parents[1] / "data" / "system_prompt_ru.md"
+    ).read_text(encoding="utf-8")
+    prompt = _build_writer_system_prompt(base, _field_budgets(), False)
+
+    assert "Покажи, как темы соседствуют" not in base
+    assert "Сопоставь темы" in base
+    assert "Не используй шаблон «В раскладе соседствуют темы…»" in prompt
+
+
+def test_pipeline_trims_biographical_addendum_but_keeps_symbolic_past_theme(monkeypatch):
+    draws = sample_draws()[:2]
+    response = {
+        "positions": [
+            {
+                "position_id": "position_1",
+                "card_id": draws[0]["card_id"],
+                "orientation": "reversed" if draws[0]["reversed"] else "upright",
+                "interpretation": (
+                    "**разлад и неверный выбор** Символическая тема прошлого — "
+                    "энтузиазм, свежие идеи и смелые первые шаги в начале отношений. "
+                    "Возможно, это могло сформировать текущую ситуацию."
+                ),
+                "position_fit": "fit",
+            },
+            {
+                "position_id": "position_2",
+                "card_id": draws[1]["card_id"],
+                "orientation": "reversed" if draws[1]["reversed"] else "upright",
+                "position_answer": (
+                    "В текущей ситуации планы могут буксовать; стоит сверить расчёты "
+                    "и ожидания перед разговором."
+                ),
+                "position_fit": "fit",
+            },
+        ],
+        "synthesis_positions": ["position_1", "position_2"],
+        "synthesis": "В раскладе одновременно заметны темы разлада и задержек.",
+        "advice": "Перед разговором сверяйте планы с доступными ресурсами.",
+    }
+    monkeypatch.setattr(
+        OllamaClient,
+        "chat",
+        lambda self, messages, *, schema=None: json.dumps(response, ensure_ascii=False),
+    )
+
+    result = interpret_structured_reading(
+        {
+            "question": "Как подготовиться к разговору?",
+            "deck": "jane_austen",
+            "draws": draws,
+            "positions": [
+                {
+                    "n": 1,
+                    "title": "Прошлое",
+                    "meaning": "Разлад, сомнения и выбор под влиянием страха.",
+                },
+                {
+                    "n": 2,
+                    "title": "Настоящее",
+                    "meaning": "Задержки и необходимость пересмотреть расчёты.",
+                },
+            ],
+        }
+    )
+
+    past_text = result["structured"]["positions"][0]["interpretation"]
+    assert "Символическая тема прошлого" in past_text
+    assert "могли возникнуть" not in past_text
+    assert "могло сформировать" not in past_text
+    assert "в начале отношений" not in past_text
+    assert "первые шаги" not in past_text
+    assert any(flag["code"] == "past_biographical_trimmed" for flag in result["flag_details"])
+    assert not any(
+        flag["severity"] == "blocker" and flag["code"] == "past_biographical_reconstruction"
+        for flag in result["flag_details"]
+    )
+
+
+def test_pipeline_adds_card_grounded_action_when_help_position_only_describes_obstacle(
+    monkeypatch,
+):
+    draws = [
+        {"position_n": 1, "card_id": "teacups_04", "reversed": False},
+        {"position_n": 2, "card_id": "teacups_lord", "reversed": True},
+        {"position_n": 3, "card_id": "quills_04", "reversed": True},
+        {"position_n": 4, "card_id": "coins_06", "reversed": False},
+        {"position_n": 5, "card_id": "coins_09", "reversed": True},
+    ]
+    positions = [
+        (
+            "В текущей ситуации заметна эмоциональная усталость и апатия, "
+            "из-за чего вы можете не замечать предложения коллег."
+        ),
+        (
+            "Взаимодействие может затрудняться нежеланием брать на себя ответственность "
+            "или податливостью чужому влиянию, что мешает проявить инициативу в"
+        ),
+        (
+            "Препятствием становится выгорание, когда пауза не приносит восстановления сил."
+        ),
+        (
+            "Скрытая возможность заключается во взаимопомощи и справедливом обмене ресурсами."
+        ),
+        (
+            "Итогом может стать благополучие, которое важно не строить на чужих ресурсах."
+        ),
+    ]
+    response = {
+        "positions": [
+            {
+                "position_id": f"position_{index}",
+                "card_id": draw["card_id"],
+                "orientation": "reversed" if draw["reversed"] else "upright",
+                "interpretation": answer,
+                "position_fit": "fit",
+            }
+            for index, (draw, answer) in enumerate(zip(draws, positions, strict=True), start=1)
+        ],
+        "synthesis_positions": ["position_2", "position_4"],
+        "synthesis": "В раскладе одновременно заметны темы самостоятельности и взаимопомощи.",
+        "advice": (
+            "Обсудите распределение задач и заранее обозначьте, где нужна взаимная поддержка."
+        ),
+    }
+    monkeypatch.setattr(
+        OllamaClient,
+        "chat",
+        lambda self, messages, *, schema=None: json.dumps(response, ensure_ascii=False),
+    )
+
+    result = interpret_structured_reading(
+        {
+            "question": "Что поможет наладить взаимодействие в небольшой команде?",
+            "deck": "jane_austen",
+            "spread_id": "career_5",
+            "draws": draws,
+        }
+    )
+
+    help_text = result["structured"]["positions"][1]["interpretation"]
+    assert "Полезно заранее обозначить свою позицию" in help_text
+    assert "инициативу. Полезно" in help_text
+    assert "в Полезно" not in help_text
+    assert any(flag["code"] == "position_help_action_added" for flag in result["flag_details"])
+    assert not any(
+        flag["code"] == "position_alignment"
+        and "Позиция «Что помогает»" in flag["detail"]
+        for flag in result["flag_details"]
+    )
+    assert not any(
+        flag["severity"] == "blocker" and flag["code"] == "position_contract_mismatch"
+        for flag in result["flag_details"]
+    )
+
+
+def test_causality_diagnostics_are_kept_in_metrics_not_admin_flags(monkeypatch):
+    draws = sample_draws()
+    initial = {
+        "positions": [
+            {
+                "position_id": position["id"],
+                "card_id": draw["card_id"],
+                "orientation": "reversed" if draw["reversed"] else "upright",
+                "position_answer": (
+                    "Нетерпение может прервать обсуждение, поэтому разговор может не завершиться. "
+                    "Это лишь один возможный сценарий развития событий."
+                ),
+                "position_fit": "fit",
+            }
+            for position, draw in zip(WHAT_WILL_HAPPEN_POSITIONS, draws, strict=True)
+        ],
+        "synthesis_positions": ["situation", "influences"],
+        "advice": "Сопоставьте факты и выберите один проверяемый шаг.",
+    }
+
+    def fake_chat(self, messages, *, schema=None):
+        return json.dumps(initial, ensure_ascii=False)
+
+    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
+    result = interpret_structured_reading(
+        {
+            "question": "Как будет развиваться разговор?",
+            "draws": draws,
+            "deck": "jane_austen",
+        }
+    )
+    assert not any(
+        item["code"] in {"position_causality", "synthesis_causality", "repair_no_change"}
+        for item in result["flag_details"]
+    )
+    assert "position_causality" in result["metrics"]["diagnostic_trace"]
+
+
+def test_pipeline_rewrites_cross_position_causal_story_to_neutral_verified_themes(monkeypatch):
+    draws = sample_draws()
+    response = {
+        "positions": [
+            {
+                "position_id": position["id"],
+                "card_id": draw["card_id"],
+                "orientation": "reversed" if draw["reversed"] else "upright",
+                "position_answer": (
+                    "Карта раскрывает значимую сторону вопроса и предлагает рассмотреть её "
+                    "без поспешного вывода о конкретных событиях."
+                ),
+                "position_fit": "fit",
+            }
+            for position, draw in zip(WHAT_WILL_HAPPEN_POSITIONS, draws, strict=True)
+        ],
+        "synthesis_positions": ["situation", "development"],
+        "synthesis": (
+            "Преобладают мечи: прошлое с разладом привело к нынешней задержке, "
+            "а стойкость позволит выйти из тупика."
+        ),
+        "advice": "Сопоставьте доступные факты и выберите один проверяемый шаг.",
+    }
+    monkeypatch.setattr(
+        OllamaClient,
+        "chat",
+        lambda self, messages, *, schema=None: json.dumps(response, ensure_ascii=False),
+    )
+
+    result = interpret_structured_reading(
+        {
+            "question": "Как будет развиваться разговор?",
+            "deck": "jane_austen",
+            "draws": draws,
+        }
+    )
+
+    assert any(
+        flag["severity"] == "review"
+        and flag["code"] == "synthesis_rewritten"
+        and flag["where"] == "synthesis"
+        for flag in result["flag_details"]
+    )
+    assert not any(
+        flag["severity"] == "blocker" and flag["code"] == "synthesis_causal_overreach"
+        for flag in result["flag_details"]
+    )
+    assert not any(
+        flag["severity"] == "blocker"
+        and flag["code"] == "card_distribution_claim"
+        and flag["where"] == "synthesis"
+        for flag in result["flag_details"]
+    )
+    assert "Тема вопроса — «разговор»" in result["structured"]["synthesis"]
+    assert "привело к" not in result["structured"]["synthesis"]
+    assert "synthesis_causality" in result["metrics"]["diagnostic_trace"]

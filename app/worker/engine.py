@@ -125,6 +125,9 @@ def interpret_result(payload: dict, mock: bool = True) -> dict:
                     "calls": result.get("calls"),
                     "elapsed_ms": result.get("elapsed_ms"),
                     **result.get("model_metrics", {}),
+                    "diagnostic_trace": (result.get("metrics") or {}).get(
+                        "diagnostic_trace", {}
+                    ),
                 },
             }
         if get_settings().reading_pipeline == "legacy":
