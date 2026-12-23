@@ -24,8 +24,15 @@ router = Router()
 
 
 def start_keyboard(settings, user_id: int | None) -> ReplyKeyboardMarkup:
+    is_admin = user_id is not None and user_id in settings.admins
+    app_url = (
+        settings.miniapp_admin_url
+        if is_admin and settings.miniapp_admin_url
+        else settings.miniapp_url
+    )
+    button_text = "Открыть панель администратора" if is_admin else "Открыть расклад"
     rows = [
-        [KeyboardButton(text="Открыть расклад", web_app=WebAppInfo(url=settings.miniapp_url))]
+        [KeyboardButton(text=button_text, web_app=WebAppInfo(url=app_url))]
     ]
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 

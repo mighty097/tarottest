@@ -6,7 +6,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from app.core.config import get_settings
 
@@ -66,13 +66,26 @@ async def notify_new_request(
         f"Заявка №{request_id}\n"
         f"Клиент: {html.escape(first_name or 'Без имени')}\n"
         f"Тема: {html.escape(title)}\n"
-        f"Вопрос: {html.escape(question or 'Готовый расклад')}\n\n"
-        f"Откройте панель администратора: {html.escape(settings.miniapp_admin_url or 'http://127.0.0.1:8000/')}"
+        f"Вопрос: {html.escape(question or 'Готовый расклад')}"
     )
+    reply_markup = None
+    if settings.miniapp_admin_url:
+        reply_markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="Открыть панель администратора",
+                        web_app=WebAppInfo(url=settings.miniapp_admin_url),
+                    )
+                ]
+            ]
+        )
+    else:
+        text += "\n\nПанель администратора не настроена: MINIAPP_ADMIN_URL."
     try:
         for admin_id in settings.admins:
             try:
-                await bot.send_message(admin_id, text)
+                await bot.send_message(admin_id, text, reply_markup=reply_markup)
             except Exception:
                 log.exception("Could not notify admin %s about request %s", admin_id, request_id)
     finally:

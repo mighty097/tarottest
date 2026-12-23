@@ -90,6 +90,57 @@ input[type=range] { accent-color: var(--accent); padding: 0; }
 .position-audit small { display: block; margin-top: 6px; color: var(--muted); }
 @media (max-width: 650px) { .lab-draw { grid-template-columns: 1fr; gap: 7px; } .comparison-grid { grid-template-columns: 1fr; } .comparison-text { min-height: 260px; } }
 
+/* Admin workbench: calm, high-clarity desktop layout inspired by Apple HIG. */
+body:has(.admin-layout) { background: #f5f5f7; color: #1d1d1f; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.shell:has(.admin-layout) { width: min(100%, 1480px); padding: 18px 28px 48px; color: #1d1d1f; }
+.shell:has(.admin-layout) header { padding: 8px 2px 16px; border-bottom-color: #dedee3; }
+.shell:has(.admin-layout) h1 { margin: 8px 0 4px; font: 600 27px/1.2 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; letter-spacing: -.025em; }
+.shell:has(.admin-layout) .eyebrow { color: #77777e; letter-spacing: .12em; }
+.shell:has(.admin-layout) .subtitle { color: #6e6e73; font: 13px/1.4 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.shell:has(.admin-layout) .tabs { gap: 6px; padding: 12px 0; border-bottom-color: #dedee3; }
+.shell:has(.admin-layout) .tabs button { color: #626269; font: 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.shell:has(.admin-layout) .tabs button.active { background: #e5e5ea; color: #1d1d1f; }
+.shell:has(.admin-layout) section { padding: 18px 0; }
+.shell:has(.admin-layout) .section-title { color: #1d1d1f; font: 600 18px/1.3 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.shell:has(.admin-layout) .count { background: #e5e5ea; color: #515158; padding: 0 9px; }
+.queue-tools { display: grid; grid-template-columns: minmax(240px, 1fr) 220px; gap: 10px; margin: 12px 0 16px; }
+.shell:has(.admin-layout) input:not([type=checkbox]), .shell:has(.admin-layout) textarea, .shell:has(.admin-layout) select { background: #fff; color: #1d1d1f; border: 1px solid #d2d2d7; border-radius: 10px; font: 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; box-shadow: 0 1px 2px #00000008; }
+.shell:has(.admin-layout) input:focus, .shell:has(.admin-layout) textarea:focus, .shell:has(.admin-layout) select:focus { border-color: #007aff; box-shadow: 0 0 0 3px #007aff20; }
+.admin-columns { grid-template-columns: minmax(245px, 290px) minmax(0, 1fr); gap: 18px; }
+.queue { position: sticky; top: 12px; max-height: calc(100vh - 190px); overflow: auto; padding: 4px; border: 1px solid #e1e1e6; border-radius: 14px; background: #ffffffb8; }
+.queue-item { gap: 7px; padding: 12px; border: 1px solid transparent; border-radius: 10px; background: transparent; color: #1d1d1f; font: 13px/1.4 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.queue-item span { color: #6e6e73; }
+.queue-item.chosen { border-color: #b7d4ff; background: #eaf3ff; }
+.admin-detail { padding: 22px; border: 1px solid #e1e1e6; border-radius: 16px; background: #fff; box-shadow: 0 2px 8px #00000008; }
+.admin-detail h2 { font: 600 22px/1.25 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.admin-detail > p { color: #424248; }
+.shell:has(.admin-layout) label { color: #45454b; font: 13px/1.4 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.shell:has(.admin-layout) .footnote { color: #77777e; text-align: left; }
+.shell:has(.admin-layout) .primary { background: #007aff; color: white; border-radius: 10px; font: 600 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.shell:has(.admin-layout) .secondary { background: #f2f2f7; color: #1d1d1f; border: 1px solid #dedee3; }
+.shell:has(.admin-layout) .danger { color: #d70015; border-color: #d70015; background: white; }
+.shell:has(.admin-layout) .inline-actions button { border-color: #d2d2d7; border-radius: 9px; background: #f7f7f9; color: #1d1d1f; font: 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.shell:has(.admin-layout) .inline-actions .primary.small { background: #007aff; color: white; }
+.draw-row { grid-template-columns: minmax(150px, .8fr) minmax(180px, 1fr) minmax(200px, 1.1fr); align-items: center; gap: 9px 12px; padding: 14px 0; border-bottom-color: #e8e8ed; }
+.draw-row > b { color: #242429; font: 600 13px/1.4 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.draw-row .check, .draw-row .selected-card { grid-column: 2 / -1; }
+.draw-row .selected-card { color: #34754a; font: 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.shell:has(.admin-layout) .position-edit { border-bottom-color: #e8e8ed; }
+.shell:has(.admin-layout) .settings-panel { margin-top: 16px; padding: 0; overflow: hidden; background: #fff; }
+.settings-panel summary { padding: 16px 20px; cursor: pointer; color: #45454b; font: 600 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.settings-content { padding: 0 20px 20px; }
+.shell:has(.admin-layout) .notice { border-color: #b7d4ff; background: #eaf3ff; color: #174b83; }
+.shell:has(.admin-layout) .warning { color: #a33a32; }
+@media (max-width: 760px) {
+  .shell:has(.admin-layout) { padding: 12px 12px 32px; }
+  .queue-tools { grid-template-columns: 1fr; }
+  .admin-columns { grid-template-columns: 1fr; }
+  .queue { position: static; max-height: 260px; grid-template-columns: 1fr; }
+  .admin-detail { padding: 15px; }
+  .draw-row { grid-template-columns: 1fr; }
+  .draw-row .check, .draw-row .selected-card { grid-column: 1; }
+}
+
 .memory-status { display: grid; gap: 6px; margin: 18px 0; padding: 15px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft, #211e21); }
 .memory-status b { font: 17px Georgia, 'Times New Roman', serif; }
 .memory-status span { color: var(--muted); font-size: 12px; line-height: 1.5; }

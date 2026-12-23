@@ -96,6 +96,7 @@ def _has_active_interpretation_job(db: Session, request_id: int) -> bool:
 def lab_user(
     request: Request,
     x_telegram_init_data: str | None = Header(default=None),
+    x_local_admin: str | None = Header(default=None),
 ) -> dict:
     """Allow Telegram admins, or an explicitly enabled loopback-only local lab."""
     settings = get_settings()
@@ -110,6 +111,14 @@ def lab_user(
             raise HTTPException(401, str(exc)) from exc
         require_admin(user)
         return user
+    if (
+        getattr(settings, "local_admin_enabled", False)
+        and x_local_admin == "1"
+        and _is_local_lab_request(request)
+        and getattr(settings, "admins", set())
+    ):
+        admin_id = min(settings.admins)
+        return {"user": {"id": admin_id, "first_name": "Local admin"}}
     if settings.lab_local_test_mode and _is_local_lab_request(request):
         return {"user": {"id": -1, "first_name": "Local lab"}}
     raise HTTPException(401, "Telegram authorization required")
@@ -1127,7 +1136,10 @@ def save_cards(
         raise HTTPException(404, "Заявка или схема не найдена")
     if request.sensitive_flag and not request.sensitive_reviewed:
         raise HTTPException(409, "Сначала лично прочитайте вопрос и отметьте ручную проверку")
-    if request.status != RequestStatus.SPREAD_READY.value:
+    if request.status not in {
+        RequestStatus.SPREAD_READY.value,
+        RequestStatus.CARDS_PENDING.value,
+    }:
         raise HTTPException(409, "Сначала утвердите схему")
     expected_positions = len(request.spread_json["positions"]) + int(
         bool(request.spread_json.get("clarifier"))
@@ -1156,7 +1168,8 @@ def save_cards(
                 reversed=item.reversed,
             )
         )
-    request.status = transition(request.status, RequestStatus.CARDS_PENDING).value
+    if request.status == RequestStatus.SPREAD_READY.value:
+        request.status = transition(request.status, RequestStatus.CARDS_PENDING).value
     audit(db, "cards_saved", request.id, user["user"]["id"])
     db.commit()
     return {"id": request_id, "status": request.status}
