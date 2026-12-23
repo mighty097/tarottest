@@ -1139,6 +1139,7 @@ def save_cards(
     if request.status not in {
         RequestStatus.SPREAD_READY.value,
         RequestStatus.CARDS_PENDING.value,
+        RequestStatus.DRAFT_READY.value,
     }:
         raise HTTPException(409, "Сначала утвердите схему")
     expected_positions = len(request.spread_json["positions"]) + int(
@@ -1169,6 +1170,9 @@ def save_cards(
             )
         )
     if request.status == RequestStatus.SPREAD_READY.value:
+        request.status = transition(request.status, RequestStatus.CARDS_PENDING).value
+    elif request.status == RequestStatus.DRAFT_READY.value:
+        request.status = transition(request.status, RequestStatus.SPREAD_READY).value
         request.status = transition(request.status, RequestStatus.CARDS_PENDING).value
     audit(db, "cards_saved", request.id, user["user"]["id"])
     db.commit()
