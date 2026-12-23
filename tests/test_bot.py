@@ -46,7 +46,9 @@ def test_new_request_notification_is_plain_message_not_admin_webapp(monkeypatch)
     monkeypatch.setattr(
         telegram,
         "get_settings",
-        lambda: SimpleNamespace(bot_token="token", admins={42}),
+        lambda: SimpleNamespace(
+            bot_token="token", admins={42}, miniapp_admin_url="https://tarot.example/admin.html"
+        ),
     )
     monkeypatch.setattr(telegram, "make_bot", FakeBot)
     asyncio.run(telegram.notify_new_request(123, "Клиент", "Мой вопрос", "Три карты"))
@@ -54,7 +56,7 @@ def test_new_request_notification_is_plain_message_not_admin_webapp(monkeypatch)
     assert len(sent) == 1
     assert sent[0][0] == 42
     assert "Заявка №123" in sent[0][1]
-    assert "http://127.0.0.1:8000/" in sent[0][1]
+    assert "https://tarot.example/admin.html" in sent[0][1]
     assert sent[0][2] == {}
 
 

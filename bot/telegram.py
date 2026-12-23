@@ -67,7 +67,7 @@ async def notify_new_request(
         f"Клиент: {html.escape(first_name or 'Без имени')}\n"
         f"Тема: {html.escape(title)}\n"
         f"Вопрос: {html.escape(question or 'Готовый расклад')}\n\n"
-        "Откройте локальную админ-панель на ноутбуке: http://127.0.0.1:8000/"
+        f"Откройте панель администратора: {html.escape(settings.miniapp_admin_url or 'http://127.0.0.1:8000/')}"
     )
     try:
         for admin_id in settings.admins:
