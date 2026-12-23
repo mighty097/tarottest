@@ -28,7 +28,7 @@ def test_feedback_keyboard_has_three_explicit_self_report_options():
     ]
 
 
-def test_new_request_notification_is_plain_message_not_admin_webapp(monkeypatch):
+def test_new_request_notification_uses_authenticated_admin_webapp_button(monkeypatch):
     from types import SimpleNamespace
 
     sent = []
@@ -56,11 +56,14 @@ def test_new_request_notification_is_plain_message_not_admin_webapp(monkeypatch)
     assert len(sent) == 1
     assert sent[0][0] == 42
     assert "Заявка №123" in sent[0][1]
-    assert "https://tarot.example/admin.html" in sent[0][1]
-    assert sent[0][2] == {}
+    assert "Мой вопрос" in sent[0][1]
+    keyboard = sent[0][2]["reply_markup"]
+    button = keyboard.inline_keyboard[0][0]
+    assert button.text == "Открыть панель администратора"
+    assert button.web_app.url == "https://tarot.example/admin.html"
 
 
-def test_start_keyboard_offers_only_the_client_app_to_everyone():
+def test_start_keyboard_routes_admins_to_admin_webapp_and_clients_to_client_app():
     from types import SimpleNamespace
 
     settings = SimpleNamespace(
@@ -72,9 +75,9 @@ def test_start_keyboard_offers_only_the_client_app_to_everyone():
     admin = start_keyboard(settings, 42)
     client = start_keyboard(settings, 99)
 
-    assert [row[0].text for row in admin.keyboard] == ["Открыть расклад"]
+    assert [row[0].text for row in admin.keyboard] == ["Открыть панель администратора"]
     assert [row[0].text for row in client.keyboard] == ["Открыть расклад"]
-    assert admin.keyboard[0][0].web_app.url == settings.miniapp_url
+    assert admin.keyboard[0][0].web_app.url == settings.miniapp_admin_url
 
 
 def test_empty_telegram_proxy_is_treated_as_unset(monkeypatch):

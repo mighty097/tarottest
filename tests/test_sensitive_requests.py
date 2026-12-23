@@ -6,7 +6,7 @@ from fastapi import HTTPException
 
 from app.api import routes
 from app.core.states import RequestStatus
-from app.db import Job, TarotRequest, User
+from app.db import Draw, Job, TarotRequest, User
 
 
 @pytest.mark.parametrize(
@@ -89,6 +89,45 @@ def test_sensitive_request_requires_explicit_admin_review_before_cards(database,
 
         routes.mark_sensitive_reviewed(request.id, {"user": {"id": 1}}, db)
         assert request.sensitive_reviewed is True
+
+
+def test_admin_can_correct_cards_after_initial_save(database, monkeypatch):
+    monkeypatch.setattr(routes, "require_admin", lambda _user: None)
+    monkeypatch.setattr(
+        routes,
+        "get_settings",
+        lambda: SimpleNamespace(enable_reversals=False),
+    )
+    monkeypatch.setattr(
+        routes,
+        "catalog",
+        lambda _deck: ([{"id": "candles_01"}, {"id": "coins_01"}], [], {}),
+    )
+    with database() as db:
+        owner = User(telegram_id=987655, first_name="Тест")
+        db.add(owner)
+        db.flush()
+        request = TarotRequest(
+            user_id=owner.id,
+            question="Тестовый вопрос",
+            status=RequestStatus.CARDS_PENDING.value,
+            spread_json={"positions": [{"n": 1, "title": "Ситуация", "meaning": "Сейчас"}]},
+        )
+        db.add(request)
+        db.flush()
+        db.add(Draw(request_id=request.id, position_n=1, card_id="candles_01", reversed=False))
+        db.commit()
+
+        result = routes.save_cards(
+            request.id,
+            [routes.DrawInput(position_n=1, card_id="coins_01")],
+            {"user": {"id": 1}},
+            db,
+        )
+
+        saved = db.query(Draw).filter_by(request_id=request.id).one()
+        assert result["status"] == RequestStatus.CARDS_PENDING.value
+        assert saved.card_id == "coins_01"
 
 
 def test_invite_only_is_disabled_for_public_request_intake(database, monkeypatch):

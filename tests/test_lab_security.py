@@ -68,6 +68,49 @@ def test_local_admin_header_does_not_authorize_client_endpoints(monkeypatch):
     assert exc.value.status_code == 401
 
 
+def test_local_admin_can_load_card_catalog_from_loopback_admin_panel(monkeypatch):
+    monkeypatch.setattr(
+        routes,
+        "get_settings",
+        lambda: SimpleNamespace(
+            local_admin_enabled=True,
+            admins={579013086},
+            bot_token="",
+            lab_local_test_mode=False,
+        ),
+    )
+    request = _request(
+        "127.0.0.1",
+        {"host": "127.0.0.1:8000", "origin": "http://127.0.0.1:8000", "x-local-admin": "1"},
+    )
+
+    user = routes.lab_user(request, x_telegram_init_data=None, x_local_admin="1")
+
+    assert user["user"]["id"] == 579013086
+
+
+def test_local_admin_header_cannot_load_card_catalog_from_external_origin(monkeypatch):
+    monkeypatch.setattr(
+        routes,
+        "get_settings",
+        lambda: SimpleNamespace(
+            local_admin_enabled=True,
+            admins={579013086},
+            bot_token="",
+            lab_local_test_mode=False,
+        ),
+    )
+    request = _request(
+        "127.0.0.1",
+        {"host": "127.0.0.1:8000", "origin": "https://mighty097.github.io", "x-local-admin": "1"},
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        routes.lab_user(request, x_telegram_init_data=None, x_local_admin="1")
+
+    assert exc.value.status_code == 401
+
+
 def test_direct_loopback_request_is_local():
     request = _request(
         "127.0.0.1",
