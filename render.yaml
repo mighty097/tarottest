@@ -16,7 +16,13 @@ services:
         value: production
       - key: DATABASE_URL
         value: sqlite:////var/data/tarot.sqlite3
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
       - key: WORKER_TOKEN
+        sync: false
+      - key: MINIAPP_ADMIN_URL
         sync: false
       - key: MOCK_LLM
         value: "0"
