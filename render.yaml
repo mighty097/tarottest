@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: jane-austen-tarot
+    runtime: docker
+    plan: starter
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    disk:
+      name: jane-austen-tarot-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        value: sqlite:////var/data/tarot.sqlite3
+      - key: WORKER_TOKEN
+        sync: false
+      - key: MOCK_LLM
+        value: "0"
+      - key: READING_PIPELINE
+        value: structured
+      - key: AUTO_SEND
+        value: "0"
+      - key: LOCAL_ADMIN_ENABLED
+        value: "0"
+      - key: LAB_LOCAL_TEST_MODE
+        value: "0"
+      - key: INVITE_ONLY
+        value: "0"
+      - key: DEFAULT_DECK
+        value: jane_austen
+      - key: DATA_RETENTION_DAYS
+        value: "180"
