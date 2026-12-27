@@ -326,7 +326,7 @@ body { color: var(--ink); background: #08090b !important; font-family: 'Avenir N
 .reading-card-grid.is-celtic-cross { grid-template-columns: repeat(5, minmax(0, 1fr)); grid-template-rows: repeat(4, auto); column-gap: clamp(7px, 1.4vw, 13px); row-gap: 13px; max-width: 820px; align-items: center; }
 .reading-card-grid.is-celtic-cross .reading-card { width: 100%; max-width: 150px; }
 .reading-card-grid.is-celtic-cross .reading-card:nth-child(1), .reading-card-grid.is-celtic-cross .reading-card:nth-child(2) { grid-column: 2; grid-row: 2; }
-.reading-card-grid.is-celtic-cross .reading-card:nth-child(2) { z-index: 3; --deal-rest-rotation: 90deg; --deal-rest-scale: .78; --deal-final-scale: .76; }
+.reading-card-grid.is-celtic-cross .reading-card:nth-child(2) { z-index: 3; --deal-rest-rotation: 90deg; --deal-rest-scale: .71; --deal-final-scale: .70; }
 .reading-card-grid.is-celtic-cross .reading-card:nth-child(3) { grid-column: 2; grid-row: 3; }
 .reading-card-grid.is-celtic-cross .reading-card:nth-child(4) { grid-column: 1; grid-row: 2; }
 .reading-card-grid.is-celtic-cross .reading-card:nth-child(5) { grid-column: 2; grid-row: 1; }
@@ -357,7 +357,7 @@ body { color: var(--ink); background: #08090b !important; font-family: 'Avenir N
 .reading-card.is-selected .reading-card-front { outline: 2px solid #e1c58d; outline-offset: 3px; }
 .reading-card:focus-visible { outline: 3px solid #e1c58d; outline-offset: 5px; }
 .reading-card-grid.skip-animation .reading-card { opacity: 1; transform: none; animation: none; }
-.reading-card-grid.skip-animation.is-celtic-cross .reading-card:nth-child(2) { transform: rotate(90deg) scale(.76); }
+.reading-card-grid.skip-animation.is-celtic-cross .reading-card:nth-child(2) { transform: rotate(90deg) scale(.70); }
 .reading-card-grid.skip-animation .reading-card-inner { transform: rotateY(180deg); animation: none; }
 .reading-skip { min-height: 40px; margin: 7px auto 0; padding: 0 14px; border: 1px solid rgba(216,190,133,.25); border-radius: 999px; background: transparent; color: #c8b99f; font-size: 11px; }
 .reading-card-detail { width: min(100%, 620px); margin: 18px auto 4px; padding: 19px clamp(15px, 4vw, 25px); border: 1px solid rgba(201,173,114,.28); border-radius: 13px; background: linear-gradient(140deg, rgba(47,35,49,.55), rgba(11,12,15,.8)); text-align: left; animation: section-arrive .3s ease both; }
