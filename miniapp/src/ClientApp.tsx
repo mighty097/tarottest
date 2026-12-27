@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import spreadsRaw from '../../data/spreads.jsonl?raw'
 
 type Spread = {
@@ -39,16 +39,106 @@ type CreatedRequest = {
   duplicate?: boolean
 }
 
+type ReadingPosition = {
+  position_n: number
+  position_title: string
+  card_id: string
+  card_name: string
+  orientation: 'upright' | 'reversed'
+  orientation_label: string
+  meaning: string
+  keywords: string[]
+  art_line?: string | null
+  arcana?: string | null
+  suit?: string | null
+}
+
+type ReadingData = {
+  text: string
+  spread_name: string
+  question: string
+  positions: ReadingPosition[]
+}
+
+type EmbeddedReading = ReadingData & { version: 1; request_id: number }
+
+function isEmbeddedReadingPayload(value: unknown): value is EmbeddedReading {
+  if (!value || typeof value !== 'object') return false
+  const payload = value as Record<string, unknown>
+  if (
+    payload.version !== 1
+    || !Number.isSafeInteger(payload.request_id)
+    || Number(payload.request_id) < 1
+    || typeof payload.text !== 'string'
+    || typeof payload.spread_name !== 'string'
+    || typeof payload.question !== 'string'
+    || !Array.isArray(payload.positions)
+    || payload.positions.length < 1
+    || payload.positions.length > 14
+  ) return false
+  return payload.positions.every((value) => {
+    if (!value || typeof value !== 'object') return false
+    const position = value as Record<string, unknown>
+    return Number.isSafeInteger(position.position_n)
+      && Number(position.position_n) > 0
+      && typeof position.position_title === 'string'
+      && typeof position.card_id === 'string'
+      && typeof position.card_name === 'string'
+      && (position.orientation === 'upright' || position.orientation === 'reversed')
+      && typeof position.orientation_label === 'string'
+      && typeof position.meaning === 'string'
+      && Array.isArray(position.keywords)
+      && position.keywords.every((keyword) => typeof keyword === 'string')
+      && (position.art_line === undefined || position.art_line === null || typeof position.art_line === 'string')
+      && (position.arcana === undefined || position.arcana === null || typeof position.arcana === 'string')
+      && (position.suit === undefined || position.suit === null || typeof position.suit === 'string')
+  })
+}
+
+async function decodeEmbeddedReading(token: string): Promise<EmbeddedReading> {
+  if (!token.startsWith('v1.')) throw new Error('Формат ссылки на расклад не поддерживается.')
+  if (token.length > 24500) throw new Error('Ссылка на расклад превышает допустимый размер.')
+  if (typeof DecompressionStream === 'undefined') throw new Error('Этот браузер не поддерживает открытие такого расклада.')
+  const encoded = token.slice(3).replace(/-/g, '+').replace(/_/g, '/')
+  const binary = atob(encoded + '='.repeat((4 - encoded.length % 4) % 4))
+  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0))
+  const stream = new Blob([bytes.buffer as ArrayBuffer]).stream().pipeThrough(new DecompressionStream('deflate'))
+  const reader = stream.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    totalBytes += value.byteLength
+    if (totalBytes > 262144) {
+      await reader.cancel()
+      throw new Error('Данные расклада превышают допустимый размер.')
+    }
+    chunks.push(value)
+  }
+  const jsonBytes = new Uint8Array(totalBytes)
+  let offset = 0
+  for (const chunk of chunks) {
+    jsonBytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  const payload: unknown = JSON.parse(new TextDecoder().decode(jsonBytes))
+  if (!isEmbeddedReadingPayload(payload)) {
+    throw new Error('Данные расклада повреждены или неполны.')
+  }
+  return payload
+}
+
 const DECK_ID = 'jane_austen'
 const spreads = spreadsRaw.trim().split('\n').map((line) => JSON.parse(line) as Spread).filter((spread) => spread.selectable !== false)
 const topics = ['отношения', 'работа', 'деньги', 'самопознание', 'другое']
 const configuredApi = import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '')
-const apiMode = Boolean(configuredApi) || !window.location.hostname.endsWith('github.io')
+const embeddedReadingToken = new URLSearchParams(window.location.hash.slice(1)).get('reading')
+const hasEmbeddedReading = Boolean(embeddedReadingToken?.startsWith('v1.'))
+const apiMode = !hasEmbeddedReading && (Boolean(configuredApi) || !window.location.hostname.endsWith('github.io'))
 const API = configuredApi
   ? `${configuredApi}/api`
-  : window.location.hostname.endsWith('github.io')
-    ? 'http://127.0.0.1:8000/api'
-    : '/api'
+  : '/api'
 
 const memoryFeedbackNames: Record<string, string> = {
   matched: 'совпало',
@@ -101,11 +191,22 @@ export default function ClientApp() {
   const [requests, setRequests] = useState<ClientRequest[]>([])
   const [selectedRequestId, setSelectedRequestId] = useState<number | null>(null)
   const [readingText, setReadingText] = useState('')
+  const [readingData, setReadingData] = useState<ReadingData | null>(null)
+  const [hasOpenedReading, setHasOpenedReading] = useState(false)
+  const [skipCardAnimation, setSkipCardAnimation] = useState(false)
+  const [revealedCardIndexes, setRevealedCardIndexes] = useState<Set<number>>(() => new Set())
+  const [selectedCardIndex, setSelectedCardIndex] = useState<number | null>(null)
   const [isLoadingReading, setIsLoadingReading] = useState(false)
   const [memory, setMemory] = useState<MemoryState>({ enabled: true, items: [] })
   const [isLoadingMemory, setIsLoadingMemory] = useState(false)
   const [isSavingMemory, setIsSavingMemory] = useState(false)
   const requestsInFlight = useRef(false)
+  const initialReadingHandled = useRef(false)
+  const revealedReadingIds = useRef(new Set<number>())
+  const readingLoadToken = useRef(0)
+  const embeddedReadingRef = useRef<EmbeddedReading | null>(null)
+  const readingCardGridRef = useRef<HTMLDivElement | null>(null)
+  const readingCardRefs = useRef(new Map<number, HTMLButtonElement>())
 
   const api = useCallback(async <T,>(path: string, init: RequestInit = {}): Promise<T> => {
     if (!initData) throw new Error('Откройте приложение через кнопку бота в Telegram, чтобы подтвердить ваш аккаунт.')
@@ -181,7 +282,7 @@ export default function ClientApp() {
   }, [tg])
 
   useEffect(() => {
-    if (view !== 'mine' || !initData) return
+    if (hasEmbeddedReading || view !== 'mine' || !initData) return
     let cancelled = false
     const poll = async () => {
       if (cancelled || requestsInFlight.current) return
@@ -200,6 +301,49 @@ export default function ClientApp() {
 
   const selectedSpread = spreads.find((spread) => spread.id === spreadId)
   const missingTimeframe = mode === 'spread' && Boolean(selectedSpread?.timeframe_required) && !timeframe.trim()
+
+  useLayoutEffect(() => {
+    if (!hasOpenedReading || !readingData || skipCardAnimation) return
+    const grid = readingCardGridRef.current
+    const gridBounds = grid?.getBoundingClientRect()
+    const originX = gridBounds ? gridBounds.left + gridBounds.width / 2 : null
+    const originY = gridBounds ? gridBounds.top + gridBounds.height / 2 : null
+    const cardOrigins: { element: HTMLButtonElement; x: number; y: number; rotation: string; arcX: string; arcY: string }[] = []
+    for (let index = 0; index < readingData.positions.length; index += 1) {
+      const element = readingCardRefs.current.get(index)
+      if (!element) continue
+      const bounds = element.getBoundingClientRect()
+      cardOrigins.push({
+        element,
+        x: originX === null ? 0 : originX - (bounds.left + bounds.width / 2),
+        y: originY === null ? 0 : originY - (bounds.top + bounds.height / 2),
+        rotation: `${(index % 2 === 0 ? -1 : 1) * (7 + index % 4 * 2)}deg`,
+        arcX: `${(index % 2 === 0 ? -1 : 1) * (14 + index % 3 * 5)}px`,
+        arcY: `${-24 - index % 4 * 7}px`,
+      })
+    }
+    for (const card of cardOrigins) {
+      card.element.style.setProperty('--deal-x', `${card.x}px`)
+      card.element.style.setProperty('--deal-y', `${card.y}px`)
+      card.element.style.setProperty('--deal-rotation', card.rotation)
+      card.element.style.setProperty('--deal-arc-x', card.arcX)
+      card.element.style.setProperty('--deal-arc-y', card.arcY)
+      card.element.dataset.dealReady = 'true'
+    }
+  }, [hasOpenedReading, readingData, skipCardAnimation])
+
+  useEffect(() => {
+    if (!hasOpenedReading || !readingData || selectedRequestId === null) return
+    const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const revealImmediatelyIfNeeded = () => {
+      if (!motionPreference.matches) return
+      setRevealedCardIndexes(new Set(readingData.positions.map((_, index) => index)))
+      setSkipCardAnimation(true)
+      revealedReadingIds.current.add(selectedRequestId)
+    }
+    motionPreference.addEventListener('change', revealImmediatelyIfNeeded)
+    return () => motionPreference.removeEventListener('change', revealImmediatelyIfNeeded)
+  }, [hasOpenedReading, readingData, selectedRequestId])
 
   async function submit() {
     if (isSubmitting) return
@@ -268,8 +412,14 @@ export default function ClientApp() {
         }),
       })
       setQuestion('')
+      readingLoadToken.current += 1
+      setIsLoadingReading(false)
       setSelectedRequestId(result.id)
       setReadingText('')
+      setReadingData(null)
+      setHasOpenedReading(false)
+      setSkipCardAnimation(false)
+      setSelectedCardIndex(null)
       setNotice(result.duplicate
         ? `Заявка №${result.id} уже существует. ${result.status_message}`
         : `Заявка №${result.id} принята. ${result.status_message}`)
@@ -282,20 +432,70 @@ export default function ClientApp() {
     }
   }
 
-  async function openReading(request: ClientRequest) {
+  const openReading = useCallback(async (request: ClientRequest) => {
+    const loadToken = ++readingLoadToken.current
+    const alreadyRevealed = revealedReadingIds.current.has(request.id)
     setSelectedRequestId(request.id)
     setReadingText('')
+    setReadingData(null)
+    setHasOpenedReading(alreadyRevealed)
+    setSkipCardAnimation(alreadyRevealed)
+    setSelectedCardIndex(null)
     if (!request.can_view_interpretation) return
+    if (embeddedReadingRef.current?.request_id === request.id) {
+      setReadingText(embeddedReadingRef.current.text)
+      setReadingData(embeddedReadingRef.current)
+      setIsLoadingReading(false)
+      return
+    }
     setIsLoadingReading(true)
     try {
-      const result = await api<{ text: string }>(`/requests/${request.id}/interpretation`)
+      const result = await api<ReadingData>(`/requests/${request.id}/interpretation`)
+      if (loadToken !== readingLoadToken.current) return
       setReadingText(result.text)
+      setReadingData(result)
     } catch (error) {
-      setNotice((error as Error).message)
+      if (loadToken === readingLoadToken.current) setNotice((error as Error).message)
     } finally {
-      setIsLoadingReading(false)
+      if (loadToken === readingLoadToken.current) setIsLoadingReading(false)
     }
-  }
+  }, [api])
+
+  useEffect(() => {
+    if (hasEmbeddedReading) {
+      if (embeddedReadingToken && !initialReadingHandled.current) {
+        initialReadingHandled.current = true
+        setView('mine')
+        setIsLoadingReading(true)
+        void decodeEmbeddedReading(embeddedReadingToken).then((payload) => {
+          embeddedReadingRef.current = payload
+          setRequests([{
+            id: payload.request_id,
+            status_label: 'Расклад готов',
+            status_message: 'Готовая трактовка открыта из Telegram.',
+            can_view_interpretation: true,
+            question: payload.question,
+            created_at: new Date().toISOString(),
+          }])
+          setSelectedRequestId(payload.request_id)
+          setReadingText(payload.text)
+          setReadingData(payload)
+          setHasOpenedReading(false)
+          window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
+        }).catch((error) => {
+          setNotice((error as Error).message)
+          setView('new')
+        }).finally(() => setIsLoadingReading(false))
+      }
+      return
+    }
+    const readingId = Number(new URLSearchParams(window.location.search).get('reading'))
+    if (!initData || initialReadingHandled.current || !Number.isSafeInteger(readingId) || readingId < 1) return
+    initialReadingHandled.current = true
+    setView('mine')
+    void loadRequests(true)
+    void openReading({ id: readingId, can_view_interpretation: true } as ClientRequest)
+  }, [initData, loadRequests, openReading])
 
   async function toggleMemory() {
     setIsSavingMemory(true)
@@ -358,7 +558,7 @@ export default function ClientApp() {
 
         <div className="client-step"><span>02</span><div><b>{mode === 'question' ? 'О чём вы хотите спросить?' : 'Какую историю исследуем?'}</b><small>Можно написать коротко — важна суть</small></div></div>
         <label className="client-label" htmlFor="question">Ваш вопрос <i>{mode === 'spread' ? 'необязательно' : 'обязательно'}</i></label>
-        <textarea id="question" maxLength={500} value={question} onChange={(event) => { setQuestion(event.target.value); setNotice('') }} placeholder="Например: на что мне стоит обратить внимание в ближайшее время?" />
+        <textarea id="question" maxLength={500} value={question} onChange={(event) => { setQuestion(event.target.value); setNotice('') }} placeholder="Напишите свой вопрос…" />
         <div className="client-counter">{question.length} / 500</div>
 
         <label className="client-label" htmlFor="topic">Тема</label>
@@ -385,7 +585,7 @@ export default function ClientApp() {
           </>}
         </>}
 
-        <div className="client-memory-note"><b>{apiMode ? `Персональная память ${memory.enabled ? 'включена' : 'выключена'}` : 'Персональная память включена по умолчанию'}</b><small>Она может учитывать до пяти последних обычных раскладов и ваши оценки. Личные и кризисные заявки в неё не попадают. {apiMode ? 'Настроить память можно в отдельном разделе.' : 'Настроить её можно командами /memory, /memory_off и /memory_on в чате с ботом.'}</small></div>
+        <div className="client-memory-note"><b>{apiMode ? `Память ${memory.enabled ? 'включена' : 'выключена'}` : 'Память включена'}</b><small>До пяти последних обычных раскладов. Личные и кризисные заявки не сохраняются. {apiMode ? 'Настройки — в разделе «Память».' : 'Управление — командами /memory и /memory_off в чате с ботом.'}</small></div>
         <button className="client-submit" type="button" onClick={submit} disabled={isSubmitting || (apiMode && !initData) || (!apiMode && !tg?.sendData) || (mode === 'question' && !question.trim()) || (mode === 'spread' && !spreadId) || missingTimeframe} aria-busy={isSubmitting}>
           {isSubmitting ? 'Отправляем заявку…' : 'Отправить заявку'} <span>→</span>
         </button>
@@ -399,13 +599,13 @@ export default function ClientApp() {
       </section>}
 
       {view === 'mine' && <section className="client-form client-history">
-        <div className="client-section-heading"><div><span className="client-kicker">YOUR READINGS</span><h2>Мои расклады</h2></div><button type="button" className="client-refresh" onClick={() => void loadRequests()} disabled={isLoadingRequests}>{isLoadingRequests ? 'Обновляем…' : 'Обновить'}</button></div>
-        <p className="client-section-note">Статусы обновляются автоматически, пока этот раздел открыт.</p>
+        <div className="client-section-heading"><div><span className="client-kicker">YOUR READINGS</span><h2>Мои расклады</h2></div>{!hasEmbeddedReading && <button type="button" className="client-refresh" onClick={() => void loadRequests()} disabled={isLoadingRequests}>{isLoadingRequests ? 'Обновляем…' : 'Обновить'}</button>}</div>
+        <p className="client-section-note">{hasEmbeddedReading ? 'Этот расклад открыт из Telegram и доступен без подключения к компьютеру ведущего.' : 'Статусы обновляются автоматически, пока этот раздел открыт.'}</p>
         {isLoadingRequests && requests.length === 0 && <p className="client-empty">Загружаем историю…</p>}
         {!isLoadingRequests && requests.length === 0 && <p className="client-empty">Пока здесь пусто. Первая заявка появится после отправки вопроса.</p>}
         <div className="client-request-list">
           {requests.map((request) => <article className={`client-request ${selectedRequestId === request.id ? 'chosen' : ''}`} key={request.id}>
-            <button type="button" className="client-request-main" onClick={() => { setSelectedRequestId(request.id); setReadingText('') }} aria-pressed={selectedRequestId === request.id}>
+      <button type="button" className="client-request-main" onClick={() => { readingLoadToken.current += 1; setIsLoadingReading(false); setSelectedRequestId(request.id); setReadingText(''); setReadingData(null); setHasOpenedReading(false); setSkipCardAnimation(false); setRevealedCardIndexes(new Set()); setSelectedCardIndex(null) }} aria-pressed={selectedRequestId === request.id}>
               <span className={`client-status ${statusTone(request.status_label)}`}>{request.status_label}</span>
               <b>{request.question || request.spread_name || 'Готовый расклад'}</b>
               <small>Заявка №{request.id} · {formatDate(request.created_at)}</small>
@@ -413,7 +613,77 @@ export default function ClientApp() {
             </button>
             {request.can_view_interpretation && <button type="button" className="client-reading-link" onClick={() => void openReading(request)}>{selectedRequestId === request.id && readingText ? 'Обновить текст' : 'Открыть трактовку'} <span>→</span></button>}
             {selectedRequestId === request.id && request.can_view_interpretation && <div className="client-reading">
-              {isLoadingReading ? <p className="client-empty">Открываем трактовку…</p> : readingText ? <div className="client-reading-text">{renderReadingText(readingText)}</div> : <p className="client-empty">Нажмите «Открыть трактовку», чтобы прочитать результат.</p>}
+              {isLoadingReading ? <p className="client-empty">Открываем расклад…</p> : readingData ? <>
+                <section className="reading-reveal" aria-label="Раскрытие карт">
+                  <span className="client-kicker">YOUR READING</span>
+                  <h3>{readingData.spread_name || 'Ваш расклад'}</h3>
+                  {readingData.question && <p className="reading-question">{readingData.question}</p>}
+                  {!hasOpenedReading ? <>
+                    <div className="reading-preview-back" aria-hidden="true"><span>J · A</span><i>✦</i><small>JANE AUSTEN TAROT</small></div>
+                    <button type="button" className="reading-open-button" onClick={() => {
+                      const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+                      if (reduceMotion) revealedReadingIds.current.add(request.id)
+                      setSkipCardAnimation(reduceMotion)
+                      setRevealedCardIndexes(reduceMotion
+                        ? new Set(readingData.positions.map((_, index) => index))
+                        : new Set())
+                      setHasOpenedReading(true)
+                    }}>Открыть расклад <span>→</span></button>
+                  </> : <>
+                    <div ref={readingCardGridRef} className={`reading-card-grid ${readingData.spread_name.toLocaleLowerCase('ru').includes('кельтский крест') && readingData.positions.length === 10 ? 'is-celtic-cross' : ''} ${skipCardAnimation ? 'skip-animation' : ''}`}>
+                      {readingData.positions.map((card, index) => <button
+                        type="button"
+                        key={`${card.position_n}-${card.card_id}`}
+                        ref={(element) => { if (element) readingCardRefs.current.set(index, element); else readingCardRefs.current.delete(index) }}
+                        className={`reading-card ${hasOpenedReading && !skipCardAnimation ? 'is-dealing' : ''} ${card.orientation === 'reversed' ? 'is-reversed' : ''} ${selectedCardIndex === index ? 'is-selected' : ''}`}
+                        style={{ '--card-index': index } as React.CSSProperties}
+                        disabled={hasOpenedReading && !skipCardAnimation && !revealedCardIndexes.has(index)}
+                        aria-expanded={selectedCardIndex === index}
+                        aria-controls={selectedCardIndex === index ? 'reading-card-detail' : undefined}
+                        aria-label={hasOpenedReading && (skipCardAnimation || revealedCardIndexes.has(index))
+                          ? `${card.position_title}: ${card.card_name}, ${card.orientation_label}. ${selectedCardIndex === index ? 'Скрыть описание' : 'Показать описание'}`
+                          : `Карта ${index + 1}, ${hasOpenedReading ? 'раскрывается' : 'рубашка вверх'}`}
+                        onAnimationEnd={(event) => {
+                          if (event.animationName === 'reading-card-flip') {
+                            setRevealedCardIndexes((current) => {
+                              if (current.has(index)) return current
+                              const next = new Set(current)
+                              next.add(index)
+                              return next
+                            })
+                            if (index === readingData.positions.length - 1) revealedReadingIds.current.add(request.id)
+                          }
+                        }}
+                        onClick={() => setSelectedCardIndex((current) => current === index ? null : index)}
+                      >
+                        <span className="reading-card-inner">
+                          <span className="reading-card-back" aria-hidden="true"><i>✦</i><b>J · A</b><small>JANE AUSTEN TAROT</small></span>
+                          <span className="reading-card-front" aria-hidden={!(hasOpenedReading && (skipCardAnimation || revealedCardIndexes.has(index)))}>
+                            <small>{String(card.position_n).padStart(2, '0')} · {card.position_title}</small>
+                            <b>{card.card_name}</b>
+                            <i>{card.orientation === 'reversed' ? '↶' : '✦'}</i>
+                            <span>{card.orientation_label}</span>
+                          </span>
+                        </span>
+                      </button>)}
+                    </div>
+                    {!skipCardAnimation && <button type="button" className="reading-skip" onClick={() => { revealedReadingIds.current.add(request.id); setRevealedCardIndexes(new Set(readingData.positions.map((_, index) => index))); setSkipCardAnimation(true) }}>Пропустить анимацию</button>}
+                    {selectedCardIndex !== null && readingData.positions[selectedCardIndex] && <article id="reading-card-detail" className="reading-card-detail" aria-live="polite">
+                      <span className="client-kicker">{readingData.positions[selectedCardIndex].position_title}</span>
+                      <h4>{readingData.positions[selectedCardIndex].card_name}</h4>
+                      <p className="reading-orientation">{readingData.positions[selectedCardIndex].orientation_label}</p>
+                      {readingData.positions[selectedCardIndex].art_line && <p className="reading-art-line">{readingData.positions[selectedCardIndex].art_line}</p>}
+                      <p>{readingData.positions[selectedCardIndex].meaning}</p>
+                      {readingData.positions[selectedCardIndex].keywords.length > 0 && <div className="reading-keywords">{readingData.positions[selectedCardIndex].keywords.map((word) => <span key={word}>{word}</span>)}</div>}
+                    </article>}
+                  </>}
+                </section>
+                {hasOpenedReading && <section className="reading-full-text">
+                  <span className="client-kicker">THE INTERPRETATION</span>
+                  <h3>История, которую рассказывают карты</h3>
+                  <div className="client-reading-text">{renderReadingText(readingText)}</div>
+                </section>}
+              </> : <p className="client-empty">Не удалось загрузить расклад. Попробуйте открыть его ещё раз.</p>}
             </div>}
           </article>)}
         </div>
