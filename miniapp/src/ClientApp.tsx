@@ -331,11 +331,10 @@ export default function ClientApp() {
   return (
     <main className="client-shell">
       <header className="client-header">
-        <div className="client-mark">J · A</div>
-        <div className="client-kicker">JANE AUSTEN TAROT · PRIVATE READING</div>
-        <h1>История начинается<br /><em>с вопроса.</em></h1>
-        <p>Спокойно сформулируйте то, что сейчас занимает ваши мысли. Ведущий внимательно прочитает заявку и подготовит расклад.</p>
-        <div className="client-rule"><span>✦</span></div>
+        <div className="client-brandline"><div className="client-mark">J · A</div><div className="client-kicker">JANE AUSTEN TAROT <span>·</span> PRIVATE READING</div></div>
+        <img className="client-deck-art" src="./jat-card-triptych.svg" alt="Три орнаментальные карты Таро в чёрном, золотом и фиолетовом цвете" />
+        <h1>Таро Джейн Остин</h1>
+        <p className="client-header-caption">Ваш вопрос. Три карты. Новый взгляд.</p>
       </header>
 
       {apiMode && <nav className="client-nav" aria-label="Разделы приложения">

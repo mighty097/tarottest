@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" fill="none">
+  <defs>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#FFF0B4"/><stop offset=".48" stop-color="#C9A45B"/><stop offset="1" stop-color="#80602E"/></linearGradient>
+    <linearGradient id="violet" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#D7A5FF"/><stop offset="1" stop-color="#7540A7"/></linearGradient>
+    <radialGradient id="glow"><stop stop-color="#D9B66D" stop-opacity=".22"/><stop offset="1" stop-color="#D9B66D" stop-opacity="0"/></radialGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="170%"><feGaussianBlur in="SourceAlpha" stdDeviation="13"/><feOffset dy="13"/><feComponentTransfer><feFuncA type="linear" slope=".55"/></feComponentTransfer><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <g id="corners" stroke="url(#gold)" stroke-width="1.5" opacity=".9"><path d="M28 66 Q28 28 66 28 M28 66 Q50 58 54 38 Q60 54 78 54 Q58 60 54 78 Q50 60 28 66Z"/><path d="M28 66 Q20 48 10 45 M28 66 Q12 72 12 88 M66 28 Q48 20 45 10"/><circle cx="54" cy="54" r="3" fill="#D8B56D"/></g>
+    <g id="stars" fill="url(#gold)"><path d="M0 -8 2 -2 8 0 2 2 0 8 -2 2 -8 0 -2 -2Z"/><circle cx="18" cy="-16" r="2"/><circle cx="-19" cy="16" r="1.5"/></g>
+  </defs>
+  <ellipse cx="480" cy="420" rx="380" ry="38" fill="#000" opacity=".48"/>
+  <ellipse cx="480" cy="235" rx="440" ry="220" fill="url(#glow)"/>
+  <g filter="url(#shadow)" transform="translate(100 32) rotate(-8 150 195)">
+    <rect width="300" height="400" rx="22" fill="#08090B" stroke="#A98A4D" stroke-width="2"/>
+    <rect x="12" y="12" width="276" height="376" rx="16" stroke="#8B7040" stroke-width="1"/>
+    <rect x="20" y="20" width="260" height="360" rx="12" stroke="#3D3426"/>
+    <use href="#corners" x="10" y="10"/><use href="#corners" transform="translate(290 0) scale(-1 1)"/><use href="#corners" transform="translate(0 400) scale(1 -1)"/><use href="#corners" transform="translate(300 400) scale(-1 -1)"/>
+    <circle cx="150" cy="200" r="91" stroke="url(#gold)" stroke-width="1.5"/><circle cx="150" cy="200" r="78" stroke="#8D713E"/><circle cx="150" cy="200" r="57" stroke="url(#gold)" stroke-width="2"/>
+    <path d="M150 103V297 M53 200H247 M81 131 219 269 M219 131 81 269" stroke="#A98A4D" opacity=".55"/>
+    <circle cx="150" cy="200" r="34" fill="#08090B" stroke="url(#gold)" stroke-width="2"/><circle cx="150" cy="200" r="23" stroke="#A98A4D"/><circle cx="150" cy="200" r="5" fill="url(#gold)"/>
+    <use href="#stars" x="70" y="90"/><use href="#stars" x="230" y="310"/><use href="#stars" x="235" y="95"/><use href="#stars" x="65" y="310"/>
+    <path d="M150 45 158 61 150 77 142 61Z M150 323 158 339 150 355 142 339Z" fill="url(#gold)"/>
+    <path d="M38 150 Q68 130 82 104 M262 250 Q232 270 218 296 M38 250 Q68 270 82 296 M262 150 Q232 130 218 104" stroke="url(#gold)" opacity=".7"/>
+  </g>
+  <g filter="url(#shadow)" transform="translate(330 8)">
+    <rect width="300" height="414" rx="22" fill="#07080A" stroke="url(#gold)" stroke-width="2.2"/>
+    <rect x="12" y="12" width="276" height="390" rx="16" stroke="#8D713E"/>
+    <rect x="20" y="20" width="260" height="374" rx="12" stroke="#413625"/>
+    <use href="#corners" x="10" y="10"/><use href="#corners" transform="translate(290 0) scale(-1 1)"/><use href="#corners" transform="translate(0 414) scale(1 -1)"/><use href="#corners" transform="translate(300 414) scale(-1 -1)"/>
+    <g stroke="url(#gold)" opacity=".9"><circle cx="150" cy="207" r="88" stroke-width="2"/><circle cx="150" cy="207" r="72"/><circle cx="150" cy="207" r="58" stroke-width="2"/><circle cx="150" cy="207" r="42"/><path d="M150 100V314 M43 207H257 M74 131 226 283 M226 131 74 283"/><path d="M150 92 156 112 150 132 144 112Z M150 282 156 302 150 322 144 302Z M35 207 55 201 75 207 55 213Z M225 207 245 201 265 207 245 213Z" fill="url(#gold)"/></g>
+    <circle cx="150" cy="207" r="29" fill="#08090B" stroke="url(#gold)" stroke-width="2"/><circle cx="150" cy="207" r="17" fill="url(#glow)" stroke="#D8B66C"/><circle cx="150" cy="207" r="4" fill="#F1D28B"/>
+    <g fill="url(#gold)"><use href="#stars" x="65" y="75"/><use href="#stars" x="235" y="75"/><use href="#stars" x="65" y="340"/><use href="#stars" x="235" y="340"/></g>
+    <circle cx="150" cy="42" r="20" fill="#090A0C" stroke="url(#gold)"/><path d="M150 29V55 M137 42H163" stroke="url(#gold)"/><circle cx="150" cy="372" r="20" fill="#090A0C" stroke="url(#gold)"/><path d="M150 359V385 M137 372H163" stroke="url(#gold)"/>
+  </g>
+  <g filter="url(#shadow)" transform="translate(560 32) rotate(8 150 195)">
+    <rect width="300" height="400" rx="22" fill="#08090B" stroke="#B6A16E" stroke-width="2"/>
+    <rect x="12" y="12" width="276" height="376" rx="16" stroke="#897B5B"/><rect x="20" y="20" width="260" height="360" rx="12" stroke="#39332A"/>
+    <use href="#corners" x="10" y="10"/><use href="#corners" transform="translate(290 0) scale(-1 1)"/><use href="#corners" transform="translate(0 400) scale(1 -1)"/><use href="#corners" transform="translate(300 400) scale(-1 -1)"/>
+    <circle cx="150" cy="130" r="67" stroke="url(#gold)" stroke-width="2"/><circle cx="150" cy="130" r="53" stroke="#9D854E"/><circle cx="150" cy="130" r="42" stroke="url(#gold)"/>
+    <g stroke="url(#gold)" stroke-width="1.6"><path d="M150 40V63 M150 197V220 M60 130H83 M217 130H240 M86 66 102 82 M198 178 214 194 M214 66 198 82 M102 178 86 194"/><path d="M150 29 156 51 150 73 144 51Z M150 187 156 209 150 231 144 209Z M49 130 71 124 93 130 71 136Z M207 130 229 124 251 130 229 136Z"/></g>
+    <path d="M150 274 A39 39 0 1 0 185 322 A31 31 0 1 1 150 274Z" fill="url(#gold)"/>
+    <path d="M82 258 Q115 235 125 270 Q110 287 82 258Z M218 258 Q185 235 175 270 Q190 287 218 258Z M80 330 Q110 300 125 332 Q108 350 80 330Z M220 330 Q190 300 175 332 Q192 350 220 330Z" stroke="url(#violet)" stroke-width="2"/>
+    <g fill="url(#violet)"><use href="#stars" x="72" y="225"/><use href="#stars" x="228" y="225"/></g>
+    <path d="M150 72V91 M150 352V370" stroke="url(#gold)"/><circle cx="150" cy="72" r="4" fill="url(#violet)"/><circle cx="150" cy="352" r="4" fill="url(#violet)"/>
+  </g>
+</svg>
